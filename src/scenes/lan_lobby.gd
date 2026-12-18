@@ -29,8 +29,8 @@ var _room_name_input: LineEdit
 var _nick_input: LineEdit
 var _create_mode: String = "4p_east"
 var _create_diff: String = "normal"
-var _create_aka: bool = true
-var _create_kuitan: bool = true
+var _create_aka: bool = false
+var _create_kuitan: bool = false
 var _create_prefill_ai: bool = true
 var _mode_btns: Dictionary = {}
 var _diff_btns: Dictionary = {}
@@ -57,8 +57,8 @@ func _ready() -> void:
 
 	_create_mode = Settings.normalize_match_mode(Settings.match_mode)
 	_create_diff = Settings.ai_difficulty
-	_create_aka = Settings.aka_dora_enabled
-	_create_kuitan = Settings.kuitan_allowed
+	_create_aka = false
+	_create_kuitan = false
 
 	_build_ui()
 	_connect_network_signals()
@@ -332,7 +332,7 @@ func _build_ui() -> void:
 	var mrow := HBoxContainer.new()
 	mrow.add_theme_constant_override("separation", 5)
 	right_vb.add_child(mrow)
-	for mid: String in ["4p_east", "4p_south", "3p_east", "3p_south"]:
+	for mid: String in ["4p_single", "4p_east", "4p_south"]:
 		var b := NeonStyle.make_button(I18n.t("mode_" + mid), NeonStyle.NEON_CYAN, Vector2(0, 26), 12)
 		b.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 		var cap_m := mid
@@ -382,6 +382,7 @@ func _build_ui() -> void:
 		_refresh_create_controls()
 	)
 	rrow.add_child(_kuitan_btn)
+	rrow.visible = false  # 山西扣点无赤宝牌 / 食断开关
 
 	_prefill_btn = NeonStyle.make_button("", NeonStyle.NEON_CYAN, Vector2(0, 26), 12)
 	_prefill_btn.pressed.connect(func():

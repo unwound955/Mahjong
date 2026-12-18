@@ -1,0 +1,16 @@
+{
+  "hostAbi": 4,
+  "monoEnabled": true,
+  "nativeAotEnabled": true,
+  "architecture": "arm64-v8a",
+  "target": "template_release",
+  "renderingDrivers": [
+    "vulkan",
+    "opengl3"
+  ],
+  "automaticSigningBackend": {
+    "type": "native",
+    "protocolVersion": 1,
+    "sha256": "d586b8fb3bdfc7e83ee70f7fee6daeb1174d5544ec74ba98d315bfd2aec27553"
+  }
+}

@@ -24,12 +24,15 @@ var _client_furiten: bool = false
 var _client_riichi_furiten: bool = false
 var _client_visible_counts34: Array[int] = []
 var _client_final_standings: Array[Dictionary] = []
+var _client_revealed_hands: Array = []
+var _match_seed: int = 0
 
 # Interaction state
 var _riichi_arm_mode: bool = false
 var _ai_timer: float = 0.0
 var _busy_waiting: bool = false
 var _hovered_tile_id: int = -1
+var _mobile_selected_tid: int = -1
 var _bg_time: float = 0.0
 var _round_stats_recorded: bool = false
 var _match_stats_recorded: bool = false
@@ -68,6 +71,8 @@ var _chi_picker_box: HBoxContainer
 var _vfx: VfxOverlay
 var _result_overlay: Control
 var _result_panel: PanelContainer
+var _result_restore_btn: Button
+var _result_minimized: bool = false
 var _settings_overlay: SettingsModal
 
 func _ready() -> void:
@@ -135,6 +140,17 @@ func _is_human_seat(s: int) -> bool:
 		return s == 0
 	return s >= 0 and s < GameSession.lan_seat_is_human.size() and GameSession.lan_seat_is_human[s]
 
+func _make_patrol_recorder(pcount: int) -> PatrolRecorder:
+	var rec := PatrolRecorder.new()
+	var meta: Array = []
+	for s in range(pcount):
+		if _is_human_seat(s):
+			meta.append({"seat": s, "type": "human"})
+		else:
+			meta.append({"seat": s, "type": "ai", "model": AiPlayer.model_id(difficulty)})
+	rec.configure(meta, _match_seed)
+	return rec
+
 func _seat_display_name(s: int) -> String:
 	if _is_lan_match and s >= 0 and s < GameSession.lan_seat_names.size() and GameSession.lan_seat_names[s] != "":
 		return GameSession.lan_seat_names[s]
@@ -177,8 +193,15 @@ func _start_new_match() -> void:
 	_match_replay_id = int(Time.get_unix_time_from_system())
 	_manual_hand_order.clear()
 	_result_overlay.visible = false
+	_result_minimized = false
+	if _result_restore_btn != null:
+		_result_restore_btn.visible = false
 	var cfg := GameSession.build_rules_config()
-	engine.start_match(cfg)
+	_match_seed = int(randi()) & 0x7fffffff
+	if _match_seed == 0:
+		_match_seed = 1
+	engine.recorder = _make_patrol_recorder(cfg.player_count)
+	engine.start_match(cfg, _match_seed)
 	_update_dynamic_bgm()
 	_refresh_all()
 	_schedule_next_step(0.35)
@@ -216,16 +239,24 @@ func _build_scene_tree() -> void:
 
 	# Bottom-Right Action Prompt Buttons
 	_action_bar = GridContainer.new()
-	_action_bar.columns = 2
-	_action_bar.position = Vector2(746, 468)
-	_action_bar.size = Vector2(206, 66)
-	_action_bar.add_theme_constant_override("h_separation", 6)
-	_action_bar.add_theme_constant_override("v_separation", 6)
+	if MobileProfile.is_mobile():
+		# 移动端：右侧单列大按钮，避开手牌与右上家头像，减少误触
+		_action_bar.columns = 1
+		_action_bar.position = Vector2(828, 274)
+		_action_bar.size = Vector2(124, 252)
+		_action_bar.add_theme_constant_override("h_separation", 8)
+		_action_bar.add_theme_constant_override("v_separation", 8)
+	else:
+		_action_bar.columns = 2
+		_action_bar.position = Vector2(746, 468)
+		_action_bar.size = Vector2(206, 66)
+		_action_bar.add_theme_constant_override("h_separation", 6)
+		_action_bar.add_theme_constant_override("v_separation", 6)
 	_shake_root.add_child(_action_bar)
 
 	# Chi combo selector popup
 	_chi_picker_panel = PanelContainer.new()
-	_chi_picker_panel.position = Vector2(560, 412)
+	_chi_picker_panel.position = Vector2(636, 320) if MobileProfile.is_mobile() else Vector2(560, 412)
 	_chi_picker_panel.visible = false
 	_chi_picker_panel.add_theme_stylebox_override("panel", NeonStyle.panel(NeonStyle.NEON_GREEN, Color("#0d1728", 0.96), 2, 6))
 	_shake_root.add_child(_chi_picker_panel)
@@ -250,6 +281,18 @@ func _build_scene_tree() -> void:
 	_result_panel.size = Vector2(760, 452)
 	_result_panel.add_theme_stylebox_override("panel", NeonStyle.panel(NeonStyle.NEON_AMBER, Color("#0e1526", 0.98), 2, 12))
 	_result_overlay.add_child(_result_panel)
+
+	# 结算最小化后可恢复的悬浮按钮（放在 overlay 外，最小化时仍可点击）
+	_result_restore_btn = NeonStyle.make_button(I18n.t("res_restore"), NeonStyle.NEON_AMBER, Vector2(148, 34), 12)
+	_result_restore_btn.position = Vector2(406, 12)
+	_result_restore_btn.size = Vector2(148, 34)
+	_result_restore_btn.visible = false
+	_result_restore_btn.z_index = 30
+	_result_restore_btn.pressed.connect(func():
+		SfxManager.play("clack")
+		_restore_result_overlay()
+	)
+	add_child(_result_restore_btn)
 
 	_build_settings_overlay()
 
@@ -463,6 +506,9 @@ func _schedule_next_step(delay_normal: float = 0.28) -> void:
 	_busy_waiting = true
 
 func _try_auto_human_action() -> bool:
+	# 山西扣点不允许托管/自动代打
+	if not bool(engine.shansi.get("allowAuto", false)):
+		return false
 	if _is_lan_client:
 		if _client_action_sent:
 			return false
@@ -522,7 +568,7 @@ func _step_game_loop() -> void:
 			if _try_auto_human_action():
 				return
 			var acts := engine.get_self_actions(s)
-			if engine.is_riichi[s] and (not acts["can_tsumo"]) and acts["ankan_types"].is_empty() and acts["kita_tiles"].is_empty():
+			if engine.is_riichi[s] and (not acts["can_tsumo"]) and acts["ankan_types"].is_empty() and acts["shouminkan_tiles"].is_empty() and acts["kita_tiles"].is_empty():
 				_execute_discard_with_fx(s, engine.drawn_tile_id, false)
 			else:
 				_refresh_all()
@@ -539,13 +585,14 @@ func _step_game_loop() -> void:
 			if _is_human_seat(s) and not engine.submitted_claims.has(s):
 				any_human_pending = true
 		for s in pending:
-			if _is_human_seat(s) or engine.submitted_claims.has(s):
+			if engine.phase != MatchEngine.Phase.WAIT_CLAIMS:
+				break
+			if _is_human_seat(s) or engine.submitted_claims.has(s) or engine.is_claim_blocked(s):
 				continue
 			var cl := AiPlayer.choose_claim_action(engine, s, difficulty, seat_chars[s].ai_profile)
-			var ctype: String = str(cl.get("type", "skip"))
+			var rl_before := engine.replay_log.size()
 			engine.submit_claim(s, cl)
-			if ctype != "skip" and ctype != "ron" and not any_human_pending:
-				_announce_call_fx(s, ctype)
+			_announce_calls_from_replay(rl_before)
 
 		if engine.phase == MatchEngine.Phase.WAIT_CLAIMS:
 			if _try_auto_human_action():
@@ -656,6 +703,20 @@ func _announce_call_fx(seat: int, ctype: String) -> void:
 	_vfx.spawn_themed_burst(seat_anchor, prof.vfx_theme, col, prof.secondary_color, 22, 135.0)
 	_vfx.trigger_shake(3.0, 0.12)
 
+func _announce_calls_from_replay(from_idx: int) -> void:
+	if from_idx < 0 or from_idx > engine.replay_log.size():
+		from_idx = 0
+	for i in range(from_idx, engine.replay_log.size()):
+		var ev: Dictionary = engine.replay_log[i]
+		var et := str(ev.get("event", ""))
+		var s := int(ev.get("seat", -1))
+		if s < 0:
+			continue
+		if et == "pon":
+			_announce_call_fx(s, "pon")
+		elif et == "daiminkan" or et == "minkan":
+			_announce_call_fx(s, "daiminkan")
+
 func _announce_win_fx(seat: int, wtype: String) -> void:
 	if _is_lan_host:
 		LanNetwork.broadcast_fx_event({"type": "win", "seat": seat, "win_type": wtype})
@@ -736,7 +797,11 @@ func _refresh_top_bar() -> void:
 		_btn_settings.tooltip_text = I18n.t("menu_settings")
 
 func _refresh_dora_tray() -> void:
-	_dora_lbl.text = I18n.t("dora_label")
+	# 山西扣点无宝牌指示牌，宝牌托盘隐藏
+	if _dora_tray != null:
+		_dora_tray.visible = false
+	if _dora_lbl != null:
+		_dora_lbl.text = I18n.t("dora_label")
 	for c in _dora_box.get_children():
 		_dora_box.remove_child(c)
 		c.queue_free()
@@ -775,6 +840,8 @@ func _sync_table_3d() -> void:
 	var counts_v: Array[int] = [0, 0, 0, 0]
 	var discards_v: Array = [[], [], [], []]
 	var melds_v: Array = [[], [], [], []]
+	var opp_hands_v: Array = [[], [], [], []]
+	var reveal_all := (engine.phase == MatchEngine.Phase.ROUND_OVER or engine.phase == MatchEngine.Phase.MATCH_OVER)
 
 	var pcount := engine.player_count
 	for s in range(pcount):
@@ -794,6 +861,18 @@ func _sync_table_3d() -> void:
 			for ktid in engine.kitas[s]:
 				formatted_melds.append({"type": "kita", "tiles": [int(ktid)], "from_rel": 0})
 		melds_v[vs] = formatted_melds
+		if reveal_all and vs != 0:
+			var open_h: Array = []
+			if _is_lan_client:
+				if s < _client_revealed_hands.size():
+					for rtid in _client_revealed_hands[s]:
+						if int(rtid) >= 0:
+							open_h.append(int(rtid))
+			elif s < engine.hands.size():
+				for rtid in engine.hands[s]:
+					if int(rtid) >= 0:
+						open_h.append(int(rtid))
+			opp_hands_v[vs] = open_h
 
 	var turn_vs := _logical_to_visual_seat(engine.turn_seat) if engine.phase == MatchEngine.Phase.WAIT_SELF_ACTION else -1
 	var last_vs := _logical_to_visual_seat(engine.last_discard_seat) if engine.last_discard_seat >= 0 else -1
@@ -807,6 +886,7 @@ func _sync_table_3d() -> void:
 		"turn_visual_seat": turn_vs,
 		"is_riichi": riichi_v,
 		"opp_hand_counts": counts_v,
+		"opp_hands": opp_hands_v,
 		"discards": discards_v,
 		"melds": melds_v,
 		"last_discard_visual_seat": last_vs,
@@ -862,6 +942,7 @@ func _refresh_seat_huds() -> void:
 		_seat_avatars[vs].set_expression(expr)
 
 func _refresh_player_hand() -> void:
+	_mobile_selected_tid = -1
 	for c in _player_hand_layer.get_children():
 		c.queue_free()
 	if _local_seat < 0 or _local_seat >= engine.hands.size():
@@ -969,6 +1050,19 @@ func _refresh_player_hand() -> void:
 		btn.pressed.connect(func():
 			if not cap_click:
 				return
+			# 移动端两段式出牌：第一次点选抬起并提示听牌/振听，第二次点同一张才打出，防误触
+			if MobileProfile.is_mobile() and _mobile_selected_tid != cap_tid:
+				_mobile_selected_tid = cap_tid
+				_hovered_tile_id = cap_tid
+				cap_mat.set_shader_parameter("is_hovered", true)
+				cap_btn.z_index = 5
+				cap_btn.position.y = 0.0
+				if _table_3d != null:
+					_table_3d.highlight_tile_type(cap_tid >> 2)
+				_highlight_dora_tray(cap_tid >> 2)
+				_update_wait_helper(cap_tid)
+				return
+			_mobile_selected_tid = -1
 			if _table_3d != null:
 				_table_3d.highlight_tile_type(-1)
 			_highlight_dora_tray(-1)
@@ -993,7 +1087,9 @@ func _update_wait_helper(hover_discard_tid: int) -> void:
 		_wait_helper_panel.visible = false
 		return
 
-	var waits := ShantenCalc.get_tenpai_waits(MahjongTile.counts34_from_ids(h), m_cnt)
+	var sh_rules: Dictionary = engine.get_shansi()
+	var h_counts := ShanxiRules.counts34_from_ids(h)
+	var waits := ShanxiRules.tenpai_waits(h_counts, m_cnt, sh_rules)
 	if waits.is_empty():
 		_wait_helper_panel.visible = false
 		return
@@ -1007,62 +1103,61 @@ func _update_wait_helper(hover_discard_tid: int) -> void:
 	_wait_helper_box.add_child(lbl)
 
 	var visible: Array[int] = _client_visible_counts34 if (_is_lan_client and _client_visible_counts34.size() == 34) else engine.get_visible_counts34(_local_seat)
-	var seat_w := engine.seat_wind_of(_local_seat)
-	var riichi_flag := (engine.is_riichi[_local_seat] if _local_seat < engine.is_riichi.size() else false) or _riichi_arm_mode
-	var local_kitas: Array = engine.kitas[_local_seat] if _local_seat < engine.kitas.size() else []
+	var local_melds: Array = engine.melds[_local_seat]
 	for wt in waits:
 		var item := HBoxContainer.new()
 		item.add_theme_constant_override("separation", 2)
 		var icon := TextureRect.new()
-		icon.texture = TileAtlas.get_hand_tex_by_code(MahjongTile.type_code(wt))
+		icon.texture = TileAtlas.get_hand_tex_by_code(MahjongTile.type_code(int(wt)))
 		icon.custom_minimum_size = Vector2(24, 34)
 		icon.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
 		icon.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
 		icon.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
 		item.add_child(icon)
 
-		# Check if Ron on this wait has a valid Yaku (prevents beginner No-Yaku surprises!)
+		# 山西扣点：1/2/3 不能胡；4/5/6 只能自摸；7 以上可点炮
 		var test_tid: int = int(wt) * 4 + 1
 		var test_h: Array[int] = h.duplicate()
 		test_h.append(test_tid)
-		var ron_eval := HandEval.evaluate(test_h, engine.melds[_local_seat], test_tid, {
-			"is_tsumo": false,
-			"seat_wind": seat_w,
-			"round_wind": engine.round_wind,
-			"is_riichi": riichi_flag,
-			"is_double_riichi": false,
-			"is_ippatsu": false,
-			"is_haitei": false,
-			"is_houtei": false,
-			"is_rinshan": false,
-			"is_chankan": false,
-			"is_tenhou": false,
-			"is_chiihou": false,
-			"dora_indicators": [],
-			"ura_dora_indicators": [],
-			"kuitan_allowed": engine.rules.kuitan_allowed,
-			"aka_dora_enabled": engine.rules.aka_dora_enabled,
-			"is_sanma": engine.rules.is_sanma(),
-			"kita_tiles": local_kitas,
+		var tsumo_eval := HandEval.evaluate(test_h, local_melds, test_tid, {
+			"is_tsumo": true, "shansi_rules": sh_rules,
 		})
-		var has_ron_yaku: bool = bool(ron_eval.get("valid", false))
+		var ron_eval := HandEval.evaluate(test_h, local_melds, test_tid, {
+			"is_tsumo": false, "shansi_rules": sh_rules,
+		})
+		var can_tsumo_w: bool = bool(tsumo_eval.get("valid", false))
+		var can_ron_w: bool = bool(ron_eval.get("valid", false)) and not engine.is_wait_passed(_local_seat, int(wt))
+		var tsumo_hus: int = int(tsumo_eval.get("hus", 0))
+		var ron_hus: int = int(ron_eval.get("hus", 0))
 
 		var cnt_lbl := Label.new()
-		var left_txt := I18n.t("wait_left", {"n": maxi(0, 4 - visible[wt])})
-		if not has_ron_yaku:
+		var left_n: int = maxi(0, 4 - visible[wt])
+		var left_txt := I18n.t("wait_left", {"n": left_n})
+		if left_n <= 0:
+			# 绝张：四张全部可见，实际已无法胡到
+			icon.modulate = Color(0.55, 0.52, 0.58, 1.0)
+			cnt_lbl.text = "%s[%s]" % [left_txt, I18n.t("wait_dead")]
+			NeonStyle.apply_label(cnt_lbl, 12, NeonStyle.NEON_CRIMSON)
+		elif not can_tsumo_w:
+			# 死听：1/2/3 点不能胡
 			icon.modulate = Color(0.74, 0.70, 0.76, 1.0)
 			cnt_lbl.text = "%s[%s]" % [left_txt, I18n.t("no_yaku_warn")]
 			NeonStyle.apply_label(cnt_lbl, 12, NeonStyle.NEON_CRIMSON)
+		elif can_ron_w:
+			var both_txt := I18n.t("wait_both_fmt", {"tsumo": tsumo_hus, "ron": ron_hus})
+			cnt_lbl.text = "%s %s(%s)" % [left_txt, both_txt, I18n.t("wait_tsumo_ron")]
+			NeonStyle.apply_label(cnt_lbl, 12, NeonStyle.NEON_GREEN)
 		else:
-			cnt_lbl.text = left_txt
-			NeonStyle.apply_label(cnt_lbl, 12, Color.WHITE)
+			icon.modulate = Color(0.86, 0.86, 0.92, 1.0)
+			var only_txt := I18n.t("shansi_hus_fmt", {"hus": tsumo_hus})
+			cnt_lbl.text = "%s %s(%s)" % [left_txt, only_txt, I18n.t("wait_tsumo_only")]
+			NeonStyle.apply_label(cnt_lbl, 12, NeonStyle.NEON_AMBER)
 		item.add_child(cnt_lbl)
 		_wait_helper_box.add_child(item)
 
 	var is_furi := false
 	if hover_discard_tid != -1:
-		var rf := _client_riichi_furiten if _is_lan_client else engine.riichi_furiten[_local_seat]
-		is_furi = MatchEngine.is_post_discard_furiten(h, m_cnt, engine.discards[_local_seat], hover_discard_tid, rf)
+		is_furi = engine.is_wait_passed(_local_seat, hover_discard_tid >> 2) or engine.is_furiten(_local_seat)
 	else:
 		is_furi = _client_furiten if _is_lan_client else engine.is_furiten(_local_seat)
 	if is_furi:
@@ -1072,6 +1167,12 @@ func _update_wait_helper(hover_discard_tid: int) -> void:
 		_wait_helper_box.add_child(flbl)
 
 	_wait_helper_panel.visible = true
+
+func _action_btn_size() -> Vector2:
+	return Vector2(124, 44) if MobileProfile.is_mobile() else Vector2(98, 30)
+
+func _action_btn_font() -> int:
+	return 16 if MobileProfile.is_mobile() else 12
 
 func _refresh_action_buttons() -> void:
 	for c in _action_bar.get_children():
@@ -1083,13 +1184,13 @@ func _refresh_action_buttons() -> void:
 	if engine.phase == MatchEngine.Phase.WAIT_SELF_ACTION and engine.turn_seat == _local_seat:
 		var acts: Dictionary = _client_self_actions if _is_lan_client else engine.get_self_actions(_local_seat)
 		if bool(acts.get("can_tsumo", false)):
-			var b := NeonStyle.make_button(I18n.t("act_tsumo"), NeonStyle.NEON_CRIMSON, Vector2(98, 30), 12)
+			var b := NeonStyle.make_button(I18n.t("act_tsumo"), NeonStyle.NEON_CRIMSON, _action_btn_size(), _action_btn_font())
 			b.pressed.connect(func(): _submit_local_self_action({"action": "tsumo"}))
 			_action_bar.add_child(b)
 
 		if bool(acts.get("can_riichi", false)):
 			var col := Color.WHITE if _riichi_arm_mode else NeonStyle.NEON_AMBER
-			var b := NeonStyle.make_button(I18n.t("act_riichi"), col, Vector2(98, 30), 12)
+			var b := NeonStyle.make_button(I18n.t("act_riichi"), col, _action_btn_size(), _action_btn_font())
 			b.pressed.connect(func():
 				SfxManager.play("hover")
 				_riichi_arm_mode = not _riichi_arm_mode
@@ -1102,24 +1203,24 @@ func _refresh_action_buttons() -> void:
 		var shouminkans: Array = acts.get("shouminkan_tiles", [])
 		if not ankans.is_empty():
 			var kt: int = int(ankans[0])
-			var b := NeonStyle.make_button(I18n.t("act_kan"), NeonStyle.NEON_MAGENTA, Vector2(98, 30), 12)
+			var b := NeonStyle.make_button(I18n.t("act_kan"), NeonStyle.NEON_MAGENTA, _action_btn_size(), _action_btn_font())
 			b.pressed.connect(func(): _submit_local_self_action({"action": "ankan", "tile_type": kt}))
 			_action_bar.add_child(b)
 		elif not shouminkans.is_empty():
 			var ktid: int = int(shouminkans[0])
-			var b := NeonStyle.make_button(I18n.t("act_kan"), NeonStyle.NEON_MAGENTA, Vector2(98, 30), 12)
+			var b := NeonStyle.make_button(I18n.t("act_kan"), NeonStyle.NEON_MAGENTA, _action_btn_size(), _action_btn_font())
 			b.pressed.connect(func(): _submit_local_self_action({"action": "shouminkan", "tile_id": ktid}))
 			_action_bar.add_child(b)
 
 		var kitas_a: Array = acts.get("kita_tiles", [])
 		if not kitas_a.is_empty():
 			var kita_tid: int = int(kitas_a[0])
-			var b := NeonStyle.make_button(I18n.t("act_kita"), NeonStyle.NEON_CYAN, Vector2(98, 30), 12)
+			var b := NeonStyle.make_button(I18n.t("act_kita"), NeonStyle.NEON_CYAN, _action_btn_size(), _action_btn_font())
 			b.pressed.connect(func(): _submit_local_self_action({"action": "kita", "tile_id": kita_tid}))
 			_action_bar.add_child(b)
 
 		if bool(acts.get("can_kyuushu", false)):
-			var b := NeonStyle.make_button(I18n.t("act_kyuushu"), Color("#8ea2c0"), Vector2(98, 30), 12)
+			var b := NeonStyle.make_button(I18n.t("act_kyuushu"), Color("#8ea2c0"), _action_btn_size(), _action_btn_font())
 			b.pressed.connect(func(): _submit_local_self_action({"action": "kyuushu"}))
 			_action_bar.add_child(b)
 		return
@@ -1134,9 +1235,15 @@ func _refresh_action_buttons() -> void:
 		if has_claim:
 			opts = engine.get_claim_options(_local_seat)
 
+	if has_claim and not _is_lan_client and engine.is_claim_blocked(_local_seat):
+		var wb := NeonStyle.make_button(I18n.t("act_wait_priority"), Color("#55607a"), Vector2(124, 44), 16)
+		wb.disabled = true
+		_action_bar.add_child(wb)
+		return
+
 	if has_claim:
 		if bool(opts.get("can_ron", false)):
-			var b := NeonStyle.make_button(I18n.t("act_ron"), NeonStyle.NEON_CRIMSON, Vector2(98, 30), 12)
+			var b := NeonStyle.make_button(I18n.t("act_ron"), NeonStyle.NEON_CRIMSON, _action_btn_size(), _action_btn_font())
 			b.pressed.connect(func(): _submit_local_claim({"type": "ron"}))
 			_action_bar.add_child(b)
 
@@ -1144,7 +1251,7 @@ func _refresh_action_buttons() -> void:
 			var p_combos: Array = opts.get("pon_combos", [])
 			if p_combos.is_empty():
 				p_combos = [opts["pon_tiles"]]
-			var b := NeonStyle.make_button(I18n.t("act_pon"), NeonStyle.NEON_CYAN, Vector2(98, 30), 12)
+			var b := NeonStyle.make_button(I18n.t("act_pon"), NeonStyle.NEON_CYAN, _action_btn_size(), _action_btn_font())
 			b.pressed.connect(func():
 				if p_combos.size() == 1:
 					_submit_local_claim({"type": "pon", "tiles": p_combos[0]})
@@ -1155,13 +1262,13 @@ func _refresh_action_buttons() -> void:
 
 		if bool(opts.get("can_daiminkan", false)):
 			var ktiles: Array = opts["daiminkan_tiles"]
-			var b := NeonStyle.make_button(I18n.t("act_kan"), NeonStyle.NEON_MAGENTA, Vector2(98, 30), 12)
+			var b := NeonStyle.make_button(I18n.t("act_kan"), NeonStyle.NEON_MAGENTA, _action_btn_size(), _action_btn_font())
 			b.pressed.connect(func(): _submit_local_claim({"type": "daiminkan", "tiles": ktiles}))
 			_action_bar.add_child(b)
 
 		var c_combos: Array = opts.get("chi_combos", [])
 		if not c_combos.is_empty():
-			var b := NeonStyle.make_button(I18n.t("act_chi"), NeonStyle.NEON_GREEN, Vector2(98, 30), 12)
+			var b := NeonStyle.make_button(I18n.t("act_chi"), NeonStyle.NEON_GREEN, _action_btn_size(), _action_btn_font())
 			b.pressed.connect(func():
 				if c_combos.size() == 1:
 					_submit_local_claim({"type": "chi", "tiles": c_combos[0]})
@@ -1170,7 +1277,7 @@ func _refresh_action_buttons() -> void:
 			)
 			_action_bar.add_child(b)
 
-		var skip_b := NeonStyle.make_button(I18n.t("act_skip"), Color("#6d7b94"), Vector2(98, 30), 12)
+		var skip_b := NeonStyle.make_button(I18n.t("act_skip"), Color("#6d7b94"), _action_btn_size(), _action_btn_font())
 		skip_b.pressed.connect(func():
 			SfxManager.play("hover")
 			_submit_local_claim({"type": "skip"})
@@ -1183,9 +1290,9 @@ func _show_meld_picker(claim_type: String, combos: Array) -> void:
 	var accent := NeonStyle.NEON_CYAN if claim_type == "pon" else NeonStyle.NEON_GREEN
 	for combo in combos:
 		var btn := Button.new()
-		btn.custom_minimum_size = Vector2(64, 42)
+		btn.custom_minimum_size = Vector2(78, 52) if MobileProfile.is_mobile() else Vector2(64, 42)
 		btn.focus_mode = Control.FOCUS_NONE
-		NeonStyle.apply_button_style(btn, accent, 12)
+		NeonStyle.apply_button_style(btn, accent, 16 if MobileProfile.is_mobile() else 12)
 		var hb := HBoxContainer.new()
 		hb.alignment = BoxContainer.ALIGNMENT_CENTER
 		hb.set_anchors_preset(Control.PRESET_FULL_RECT)
@@ -1218,6 +1325,9 @@ func _show_chi_picker(combos: Array) -> void:
 # ==================== ROUND RESULT & MATCH END ====================
 
 func _show_round_result() -> void:
+	_result_minimized = false
+	if _result_restore_btn != null:
+		_result_restore_btn.visible = false
 	var res := engine.last_round_result
 	for c in _result_panel.get_children():
 		c.queue_free()
@@ -1273,10 +1383,25 @@ func _show_round_result() -> void:
 		if str(eval["limit_key"]) != "":
 			rank_str = " · " + I18n.t(str(eval["limit_key"]))
 		var score_l := Label.new()
+		var pat_s := str(res.get("pattern", ""))
+		var hus_i := int(res.get("hus", 0))
+		var total_i := int(res.get("total", eval.get("total_win_points", 0)))
+		var parts: Array[String] = []
+		if pat_s != "":
+			parts.append(pat_s)
+		parts.append(I18n.t("shansi_hus_fmt", {"hus": hus_i}))
+		if bool(res.get("doubled", false)):
+			parts.append(I18n.t("shansi_tsumo_double"))
+		if bool(res.get("bao_pai", false)):
+			parts.append(I18n.t("shansi_bao_pai"))
+		if bool(res.get("chankan", false)):
+			parts.append(I18n.t("shansi_chankan"))
+		if bool(res.get("gang_bao", false)):
+			parts.append(I18n.t("shansi_gang_bao"))
 		score_l.text = "%s%s  (%s)" % [
-			I18n.t("han_fu_fmt", {"han": eval["han"], "fu": eval["fu"]}),
+			" · ".join(parts),
 			rank_str,
-			I18n.t("pts_fmt", {"pts": eval["total_win_points"]}),
+			I18n.t("shansi_pts_fmt", {"pts": total_i}),
 		]
 		NeonStyle.apply_label(score_l, 12, NeonStyle.NEON_AMBER)
 		hinfo.add_child(score_l)
@@ -1316,32 +1441,53 @@ func _show_round_result() -> void:
 			for ktid in w_kitas:
 				hand_row.add_child(_make_result_tile(int(ktid)))
 
-		# Dora & Ura-Dora Strip
-		var dora_row := HBoxContainer.new()
-		dora_row.add_theme_constant_override("separation", 6)
-		vb.add_child(dora_row)
+		# 山西扣点：无宝牌，改为展示胡数明细（基础胡数 / 翻倍 / 一包三 / 抢杠）
+		var detail_row := HBoxContainer.new()
+		detail_row.add_theme_constant_override("separation", 8)
+		vb.add_child(detail_row)
 		var dl := Label.new()
-		dl.text = I18n.t("dora_label") + ":"
+		var base_hus_i := int(res.get("base_hus", hus_i))
+		var tp_i := int(res.get("tile_point", 0))
+		var detail_parts: Array[String] = [
+			I18n.t("shansi_tile_point_fmt", {"pt": tp_i}),
+			I18n.t("shansi_base_hus_fmt", {"hus": base_hus_i}),
+		]
+		if bool(res.get("doubled", false)):
+			detail_parts.append(I18n.t("shansi_tsumo_double_fmt", {"hus": hus_i}))
+		if bool(res.get("chankan", false)):
+			detail_parts.append(I18n.t("shansi_chankan"))
+		if bool(res.get("gang_bao", false)):
+			detail_parts.append(I18n.t("shansi_gang_bao"))
+		var gang_arr: Array = res.get("gang_deltas", [])
+		if _has_nonzero_delta(gang_arr):
+			detail_parts.append(I18n.t("act_kan") + " " + _format_delta_by_seat(gang_arr))
+		dl.text = " · ".join(detail_parts)
 		NeonStyle.apply_label(dl, 12, NeonStyle.NEON_CYAN)
-		dora_row.add_child(dl)
-		for ind in res.get("dora_indicators", []):
-			dora_row.add_child(_make_result_tile(int(ind), Vector2(22, 30)))
-		if bool(w["is_riichi"]):
-			var ul := Label.new()
-			ul.text = "  " + I18n.t("ura_dora_label") + ":"
-			NeonStyle.apply_label(ul, 12, NeonStyle.NEON_MAGENTA)
-			dora_row.add_child(ul)
-			for uind in res.get("ura_dora_indicators", []):
-				dora_row.add_child(_make_result_tile(int(uind), Vector2(22, 30)))
+		detail_row.add_child(dl)
 
-		# Yaku Grid (2 columns)
+		# 胡数明细卡片（2 列）
 		var yaku_grid := GridContainer.new()
 		yaku_grid.columns = 2
 		yaku_grid.size_flags_vertical = Control.SIZE_EXPAND_FILL
 		yaku_grid.add_theme_constant_override("h_separation", 24)
 		yaku_grid.add_theme_constant_override("v_separation", 4)
 		vb.add_child(yaku_grid)
-		for y in eval["yaku"]:
+		var detail_items: Array = [
+			[I18n.t("shansi_row_pattern") if pat_s != "" else I18n.t("shansi_row_point"),
+				(pat_s + (" %d" % hus_i)) if pat_s != "" else ("%d" % hus_i)],
+			[I18n.t("shansi_row_hus"), "%d" % hus_i],
+		]
+		if bool(res.get("doubled", false)):
+			detail_items.append([I18n.t("shansi_row_tsumo"), "×2"])
+		if bool(res.get("bao_pai", false)):
+			detail_items.append([I18n.t("shansi_row_bao"), "×3 = %d" % (hus_i * 3)])
+		if bool(res.get("chankan", false)):
+			detail_items.append([I18n.t("shansi_row_chankan"), I18n.t("shansi_row_ron")])
+		if bool(res.get("gang_bao", false)):
+			detail_items.append([I18n.t("shansi_row_gangbao"), "×3 = %d" % (hus_i * 3)])
+		if _has_nonzero_delta(gang_arr):
+			detail_items.append([I18n.t("act_kan"), _format_delta_by_seat(gang_arr)])
+		for di in detail_items:
 			var ycard := PanelContainer.new()
 			ycard.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 			ycard.add_theme_stylebox_override("panel", NeonStyle.panel(Color("#253756"), Color("#121c33", 0.92), 1, 5))
@@ -1349,12 +1495,12 @@ func _show_round_result() -> void:
 			row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 			ycard.add_child(row)
 			var yn := Label.new()
-			yn.text = I18n.t(str(y["key"]))
+			yn.text = str(di[0])
 			yn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-			NeonStyle.apply_label(yn, 12, NeonStyle.NEON_AMBER if bool(y["is_yakuman"]) else NeonStyle.TEXT_MAIN)
+			NeonStyle.apply_label(yn, 12, NeonStyle.TEXT_MAIN)
 			row.add_child(yn)
 			var yh := Label.new()
-			yh.text = I18n.t("limit_yakuman") if bool(y["is_yakuman"]) else ("%d" % int(y["han"]))
+			yh.text = str(di[1])
 			NeonStyle.apply_label(yh, 12, NeonStyle.NEON_CYAN)
 			row.add_child(yh)
 			yaku_grid.add_child(ycard)
@@ -1365,6 +1511,14 @@ func _show_round_result() -> void:
 		title_l.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 		NeonStyle.apply_label(title_l, 24, NeonStyle.NEON_CYAN)
 		vb.add_child(title_l)
+
+		var draw_gang: Array = res.get("gang_deltas", [])
+		if _has_nonzero_delta(draw_gang):
+			var gl := Label.new()
+			gl.text = I18n.t("act_kan") + "  " + _format_delta_by_seat(draw_gang)
+			gl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+			NeonStyle.apply_label(gl, 12, NeonStyle.NEON_AMBER)
+			vb.add_child(gl)
 
 		var tenpai_arr: Array = res.get("tenpai", [false, false, false, false])
 		var rev_by_seat: Dictionary = {}
@@ -1457,6 +1611,14 @@ func _show_round_result() -> void:
 		cv.add_child(sl)
 		score_row.add_child(card)
 
+	var round_btn_row := HBoxContainer.new()
+	round_btn_row.alignment = BoxContainer.ALIGNMENT_CENTER
+	round_btn_row.add_theme_constant_override("separation", 12)
+	vb.add_child(round_btn_row)
+
+	var min_btn := _make_result_minimize_button()
+	round_btn_row.add_child(min_btn)
+
 	var next_btn := NeonStyle.make_button(I18n.t("menu_next_round"), NeonStyle.NEON_AMBER, Vector2(180, 34), 12)
 	next_btn.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
 	next_btn.pressed.connect(func():
@@ -1467,9 +1629,50 @@ func _show_round_result() -> void:
 			return
 		_advance_round_as_authority()
 	)
-	vb.add_child(next_btn)
+	round_btn_row.add_child(next_btn)
 
 	_result_overlay.visible = true
+
+func _has_nonzero_delta(arr: Array) -> bool:
+	for v in arr:
+		if int(v) != 0:
+			return true
+	return false
+
+func _format_delta_by_seat(arr: Array) -> String:
+	var parts: Array[String] = []
+	for i in range(arr.size()):
+		var v := int(arr[i])
+		if v == 0:
+			continue
+		var sgn := ("+%d" % v) if v > 0 else str(v)
+		if i < seat_chars.size():
+			parts.append("%s %s" % [seat_chars[i].get_display_name(), sgn])
+		else:
+			parts.append(sgn)
+	return " / ".join(parts)
+
+func _make_result_minimize_button() -> Button:
+	var min_btn := NeonStyle.make_button(I18n.t("res_minimize"), Color("#8fa3c4"), Vector2(150, 34), 12)
+	min_btn.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
+	min_btn.pressed.connect(func():
+		SfxManager.play("clack")
+		_minimize_result_overlay()
+	)
+	return min_btn
+
+func _minimize_result_overlay() -> void:
+	_result_minimized = true
+	_result_overlay.visible = false
+	if _result_restore_btn != null:
+		_result_restore_btn.visible = true
+	_sync_table_3d()
+
+func _restore_result_overlay() -> void:
+	_result_minimized = false
+	_result_overlay.visible = true
+	if _result_restore_btn != null:
+		_result_restore_btn.visible = false
 
 func _build_replay_meta(match_finished: bool, my_rank: int = 0) -> Dictionary:
 	var r_chars: Array = []
@@ -1491,6 +1694,9 @@ func _build_replay_meta(match_finished: bool, my_rank: int = 0) -> Dictionary:
 	}
 
 func _show_match_end() -> void:
+	_result_minimized = false
+	if _result_restore_btn != null:
+		_result_restore_btn.visible = false
 	for c in _result_panel.get_children():
 		c.queue_free()
 	_result_panel.add_theme_stylebox_override("panel", NeonStyle.panel(NeonStyle.NEON_AMBER, Color("#0e1526", 0.98), 2, 16))
@@ -1572,6 +1778,8 @@ func _show_match_end() -> void:
 	)
 	btn_row.add_child(rematch)
 
+	btn_row.add_child(_make_result_minimize_button())
+
 	var back := NeonStyle.make_button(I18n.t("menu_back"), NeonStyle.NEON_CYAN, Vector2(150, 36), 12)
 	back.pressed.connect(func():
 		SfxManager.play("clack")
@@ -1644,6 +1852,7 @@ func _apply_authoritative_self_action(seat: int, act: Dictionary) -> void:
 
 func _apply_authoritative_claim(seat: int, claim: Dictionary) -> void:
 	var ctype := str(claim.get("type", "skip"))
+	var rl_before := engine.replay_log.size()
 	if not engine.submit_claim(seat, claim):
 		return
 	if ctype == "ron" and engine.phase == MatchEngine.Phase.ROUND_OVER:
@@ -1651,13 +1860,15 @@ func _apply_authoritative_claim(seat: int, claim: Dictionary) -> void:
 		_refresh_all()
 		_schedule_next_step(1.05)
 		return
-	if ctype in ["pon", "chi", "daiminkan"] and engine.phase == MatchEngine.Phase.WAIT_SELF_ACTION and engine.turn_seat == seat:
-		_announce_call_fx(seat, ctype)
+	_announce_calls_from_replay(rl_before)
 	_refresh_all()
 	_schedule_next_step(0.25)
 
 func _advance_round_as_authority() -> void:
 	_result_overlay.visible = false
+	_result_minimized = false
+	if _result_restore_btn != null:
+		_result_restore_btn.visible = false
 	_round_stats_recorded = false
 	_manual_hand_order.clear()
 	var cont := engine.advance_next_round()
@@ -1689,7 +1900,7 @@ func _build_sanitized_snapshot_for_seat(seat: int) -> Dictionary:
 	var my_turn := (engine.phase == MatchEngine.Phase.WAIT_SELF_ACTION and engine.turn_seat == seat)
 	var has_claim := (engine.phase == MatchEngine.Phase.WAIT_CLAIMS and (seat in engine.pending_claim_seats) and not engine.submitted_claims.has(seat))
 	var reveal_res := (engine.phase == MatchEngine.Phase.ROUND_OVER or engine.phase == MatchEngine.Phase.MATCH_OVER)
-	return {
+	var snap := {
 		"player_count": engine.player_count,
 		"match_mode": engine.rules.match_mode,
 		"aka_dora_enabled": engine.rules.aka_dora_enabled,
@@ -1723,6 +1934,12 @@ func _build_sanitized_snapshot_for_seat(seat: int) -> Dictionary:
 		"last_round_result": engine.last_round_result.duplicate(true) if reveal_res else {},
 		"final_standings": engine.get_final_standings() if engine.phase == MatchEngine.Phase.MATCH_OVER else [],
 	}
+	if reveal_res:
+		var rev_hands: Array = []
+		for s2 in range(engine.player_count):
+			rev_hands.append(engine.hands[s2].duplicate())
+		snap["revealed_hands"] = rev_hands
+	return snap
 
 func _on_net_snapshot_received(snap: Dictionary) -> void:
 	if not _is_lan_client:
@@ -1773,7 +1990,14 @@ func _on_net_snapshot_received(snap: Dictionary) -> void:
 	engine.melds = snap.get("melds", [])
 	engine.kitas = snap.get("kitas", [])
 
-	# Populate own real hand & opaque placeholder counts for opponents (zero hidden-hand leakage!)
+	_client_revealed_hands.clear()
+	for rh_arr in snap.get("revealed_hands", []):
+		var rlist: Array[int] = []
+		for rtid in rh_arr:
+			rlist.append(int(rtid))
+		_client_revealed_hands.append(rlist)
+
+	# Populate own real hand; opponents use revealed hands only on round/match end
 	var hcounts: Array = snap.get("hand_counts", [])
 	engine.hands = []
 	for s in range(pcount):
@@ -1782,6 +2006,8 @@ func _on_net_snapshot_received(snap: Dictionary) -> void:
 			for tid in snap.get("my_hand", []):
 				mh.append(int(tid))
 			engine.hands.append(mh)
+		elif s < _client_revealed_hands.size() and not _client_revealed_hands[s].is_empty():
+			engine.hands.append(_client_revealed_hands[s].duplicate())
 		else:
 			var dummy: Array[int] = []
 			dummy.resize(int(hcounts[s]) if s < hcounts.size() else 13)
@@ -1814,6 +2040,9 @@ func _on_net_snapshot_received(snap: Dictionary) -> void:
 		_show_match_end()
 	else:
 		_result_overlay.visible = false
+		_result_minimized = false
+		if _result_restore_btn != null:
+			_result_restore_btn.visible = false
 		_round_stats_recorded = false
 
 func _on_net_fx_event_received(ev: Dictionary) -> void:

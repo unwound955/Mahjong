@@ -12,12 +12,13 @@ signal assist_option_changed(option_id: String)
 signal exit_match_requested
 signal modal_closed
 
-const TAB_ORDER: Array[String] = ["general", "audio", "appearance", "gameplay"]
+const TAB_ORDER: Array[String] = ["general", "audio", "appearance", "gameplay", "patrols"]
 const TAB_ACCENTS := {
 	"general": NeonStyle.NEON_GREEN,
 	"audio": NeonStyle.NEON_MAGENTA,
 	"appearance": NeonStyle.NEON_AMBER,
 	"gameplay": NeonStyle.NEON_CYAN,
+	"patrols": NeonStyle.NEON_AMBER,
 }
 
 var in_match_mode: bool = false
@@ -67,6 +68,15 @@ var _mode_buttons: Dictionary = {}
 var _diff_buttons: Dictionary = {}
 var _aka_btn: Button
 var _kuitan_btn: Button
+
+# Page 5: Patrol Log Export
+var _patrol_stats_lbl: Label
+var _patrol_hint_lbl: Label
+var _patrol_export_btn: Button
+var _patrol_open_btn: Button
+var _patrol_copy_btn: Button
+var _patrol_path_lbl: Label
+var _patrol_last_export_path: String = ""
 
 # Footer
 var _exit_match_btn: Button
@@ -159,6 +169,7 @@ func _build_ui() -> void:
 	_build_page_audio(page_host)
 	_build_page_appearance(page_host)
 	_build_page_gameplay(page_host)
+	_build_page_patrols(page_host)
 
 	# Footer bar
 	var foot := HBoxContainer.new()
@@ -220,6 +231,8 @@ func _build_page_general(host: Control) -> void:
 
 	var disp_row := HBoxContainer.new()
 	disp_row.add_theme_constant_override("separation", 10)
+	disp_row.visible = not MobileProfile.is_mobile()
+	_display_sec_lbl.visible = not MobileProfile.is_mobile()
 	vb.add_child(disp_row)
 
 	_win_btn = NeonStyle.make_button("", NeonStyle.NEON_CYAN, Vector2(0, 34), 12)
@@ -432,7 +445,7 @@ func _build_page_gameplay(host: Control) -> void:
 	var mode_row := HBoxContainer.new()
 	mode_row.add_theme_constant_override("separation", 6)
 	_rules_box.add_child(mode_row)
-	for m_id: String in ["4p_east", "4p_south", "3p_east", "3p_south"]:
+	for m_id: String in ["4p_single", "4p_east", "4p_south"]:
 		var b := NeonStyle.make_button("", NeonStyle.NEON_CYAN, Vector2(0, 26), 12)
 		b.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 		var cap_m := m_id
@@ -488,6 +501,110 @@ func _build_page_gameplay(host: Control) -> void:
 		settings_updated.emit()
 	)
 	rule_row.add_child(_kuitan_btn)
+	# 山西扣点固定规则：无赤宝牌、无食断，隐藏这两项开关
+	rule_row.visible = false
+
+func _build_page_patrols(host: Control) -> void:
+	var vb := _make_page(host, "patrols", 10)
+
+	_patrol_stats_lbl = Label.new()
+	NeonStyle.apply_label(_patrol_stats_lbl, 12, NeonStyle.NEON_CYAN)
+	vb.add_child(_patrol_stats_lbl)
+
+	_patrol_hint_lbl = Label.new()
+	_patrol_hint_lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	NeonStyle.apply_label(_patrol_hint_lbl, 12, Color("#9bb0cc"))
+	vb.add_child(_patrol_hint_lbl)
+
+	var row := HBoxContainer.new()
+	row.add_theme_constant_override("separation", 8)
+	vb.add_child(row)
+
+	_patrol_export_btn = NeonStyle.make_button("", NeonStyle.NEON_AMBER, Vector2(0, 34), 12)
+	_patrol_export_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_patrol_export_btn.pressed.connect(_on_export_patrols_pressed)
+	row.add_child(_patrol_export_btn)
+
+	_patrol_open_btn = NeonStyle.make_button("", NeonStyle.NEON_CYAN, Vector2(0, 34), 12)
+	_patrol_open_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_patrol_open_btn.pressed.connect(_on_open_patrol_folder_pressed)
+	row.add_child(_patrol_open_btn)
+
+	_patrol_copy_btn = NeonStyle.make_button("", NeonStyle.NEON_GREEN, Vector2(0, 34), 12)
+	_patrol_copy_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_patrol_copy_btn.pressed.connect(_on_copy_patrol_path_pressed)
+	row.add_child(_patrol_copy_btn)
+
+	_patrol_path_lbl = Label.new()
+	_patrol_path_lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_patrol_path_lbl.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	NeonStyle.apply_label(_patrol_path_lbl, 12, NeonStyle.TEXT_MAIN)
+	vb.add_child(_patrol_path_lbl)
+
+func _current_patrol_export_dir() -> String:
+	if _patrol_last_export_path != "" and FileAccess.file_exists(_patrol_last_export_path):
+		return _patrol_last_export_path.get_base_dir()
+	return PatrolExporter.source_dir_abs()
+
+func _refresh_patrols_page() -> void:
+	if _patrol_stats_lbl == null:
+		return
+	var st := PatrolExporter.collect_stats()
+	var kb := float(int(st.get("bytes", 0))) / 1024.0
+	_patrol_stats_lbl.text = I18n.t("patrol_stats_fmt", {
+		"hands": int(st.get("hands", 0)),
+		"files": int(st.get("files", 0)),
+		"kb": "%.1f" % kb,
+	})
+	_patrol_hint_lbl.text = I18n.t("patrol_export_hint")
+	_patrol_export_btn.text = I18n.t("patrol_export_btn")
+	_patrol_open_btn.text = I18n.t("patrol_open_btn")
+	_patrol_copy_btn.text = I18n.t("patrol_copy_btn")
+	if _patrol_last_export_path != "" and FileAccess.file_exists(_patrol_last_export_path):
+		_patrol_path_lbl.text = I18n.t("patrol_last_export_fmt", {"path": _patrol_last_export_path})
+		_patrol_path_lbl.add_theme_color_override("font_color", NeonStyle.NEON_GREEN)
+	else:
+		_patrol_path_lbl.text = I18n.t("patrol_source_fmt", {"path": PatrolExporter.source_dir_abs()})
+		_patrol_path_lbl.add_theme_color_override("font_color", NeonStyle.TEXT_MAIN)
+
+func _patrol_error_text(code: String) -> String:
+	if code == "no_patrols" or code == "no_records":
+		return I18n.t("patrol_no_records")
+	if code == "cannot_create_dir":
+		return I18n.t("patrol_err_dir")
+	if code == "cannot_write" or code == "write_failed":
+		return I18n.t("patrol_err_write")
+	return code
+
+func _on_export_patrols_pressed() -> void:
+	SfxManager.play("clack")
+	var res := PatrolExporter.export_all()
+	if bool(res.get("ok", false)):
+		_patrol_last_export_path = str(res.get("path", ""))
+		_refresh_patrols_page()
+		_patrol_path_lbl.text = I18n.t("patrol_export_ok_fmt", {
+			"hands": int(res.get("hands", 0)),
+			"path": _patrol_last_export_path,
+		})
+		_patrol_path_lbl.add_theme_color_override("font_color", NeonStyle.NEON_GREEN)
+	else:
+		_patrol_path_lbl.text = I18n.t("patrol_export_fail_fmt", {"reason": _patrol_error_text(str(res.get("error", "")))})
+		_patrol_path_lbl.add_theme_color_override("font_color", NeonStyle.NEON_CRIMSON)
+
+func _on_open_patrol_folder_pressed() -> void:
+	SfxManager.play("hover")
+	var target := _current_patrol_export_dir()
+	if PatrolExporter.reveal_path(target):
+		return
+	_patrol_path_lbl.text = I18n.t("patrol_open_fail") + "\n" + target
+	_patrol_path_lbl.add_theme_color_override("font_color", NeonStyle.NEON_CRIMSON)
+
+func _on_copy_patrol_path_pressed() -> void:
+	SfxManager.play("hover")
+	var target := _patrol_last_export_path if _patrol_last_export_path != "" else PatrolExporter.source_dir_abs()
+	DisplayServer.clipboard_set(target)
+	_patrol_path_lbl.text = I18n.t("patrol_copied") + "\n" + target
+	_patrol_path_lbl.add_theme_color_override("font_color", NeonStyle.NEON_GREEN)
 
 func _sync_tab_visibility() -> void:
 	for tid: String in TAB_ORDER:
@@ -579,3 +696,4 @@ func refresh() -> void:
 	if _exit_match_btn != null:
 		_exit_match_btn.text = I18n.t("menu_exit_match")
 	_close_btn.text = I18n.t("menu_close")
+	_refresh_patrols_page()

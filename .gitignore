@@ -1,11 +1,57 @@
+# ---------- Godot 引擎缓存 ----------
 .godot/
+*.translation
+export_credentials.cfg
+
+# ---------- 构建输出 / 分发产物 ----------
 dist/
-tools/vendor/
+export/
+*.exe
+*.x86_64
+*.apk
+*.aab
+*.hap
+*.app
+*.pck
+*.zip
+
+# ---------- Android 构建 ----------
+# android/build 为官方 android_source.zip 解压出的 Gradle 模板（体积大，按需自行解压）
+/android/build/
+/android/.gradle/
+/android/local.properties
+
+# ---------- HarmonyOS Next 构建 ----------
+.hvigor/
+/port/harmonyos/.hvigor/
+/port/harmonyos/oh_modules/
+/port/harmonyos/**/build/
+/port/harmonyos/**/.preview/
+/port/harmonyos/entry/libs/
+/port/harmonyos/entry/src/main/resources/rawfile/*.pck
+
+# ---------- Python 训练环境 ----------
+/train/.venv/
 __pycache__/
+*.pyc
+.ipynb_checkpoints/
+
+# ---------- 签名与本地配置 ----------
+*.keystore
+*.jks
+*.p12
+*.p7b
+*.cer
+*.csr
+
+# ---------- 其它 ----------
+tools/vendor/
 /*.png
 /*.png.import
 /*.jpg
 /*.jpg.import
 修改/
 *.tmp
+*.bak
 .DS_Store
+Thumbs.db

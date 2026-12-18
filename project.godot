@@ -5,7 +5,7 @@ config_version=5
 
 [application]
 
-config/name="Neon Mahjong Parlor"
+config/name="山西扣点麻将 · Shanxi Koudian Mahjong"
 run/main_scene="res://src/scenes/title_screen.tscn"
 config/features=PackedStringArray("4.7", "GL Compatibility")
 config/icon="res://assets/ui/app_icon.png"
@@ -27,12 +27,14 @@ LanNetwork="*res://src/autoload/lan_network.gd"
 
 window/size/viewport_width=960
 window/size/viewport_height=540
-window/size/mode=2
+window/size/mode=0
 window/size/window_width_override=1280
 window/size/window_height_override=720
 window/stretch/mode="canvas_items"
 window/stretch/aspect="keep"
 window/stretch/scale_mode="fractional"
+window/handheld/orientation=4
+window/energy_saving/keep_screen_on=true
 
 [gui]
 
@@ -41,6 +43,7 @@ theme/default_font_hinting=0
 theme/default_font_subpixel_positioning=0
 
 [rendering]
+textures/vram_compression/import_etc2_astc=true
 
 renderer/rendering_method="gl_compatibility"
 renderer/rendering_method.mobile="gl_compatibility"

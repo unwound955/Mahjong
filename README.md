@@ -1,57 +1,111 @@
-# 霓虹雀庄 (Neon Mahjong Parlor)
+# 山西扣点麻将（朔州版）
 
-在霓虹雨夜的复古爵士酒馆深处，与各具性格的牌友围坐于绿绒麻将桌旁，享受一局纯粹而惬意的日式立直麻将。
+用 Godot 4.7.2 做的山西扣点麻将，规则按朔州本地玩法实现：**牌点算胡、报听加分、包胡包杠、过水不胡、杠分单独结算**。支持单机 AI 对战、局域网联机、牌谱记录与导出，可打包运行在 Windows / Android / HarmonyOS Next。
 
-## 游戏介绍
+本项目是在开源项目 [Neon Mahjong Parlor](https://github.com/xuda-ye-math/Mahjong)（日式立直麻将）基础上改造而来：保留其 3D 牌桌、角色演出、联机框架与美术音频资源，替换了整套规则内核、AI、计分与牌谱系统。
 
-* **复古雀庄氛围与双风格 3D 牌桌**：以动态雨夜霓虹的复古爵士酒馆大厅为背景，结合立体透视 3D 麻将桌、自动麻将机升牌槽、红木桌框与霓虹灯条；支持 **像素风格 / 高清风格** 双牌桌外观以及 **翡翠绿 / 琉璃蓝 / 琥珀黄 / 樱花粉 / 水晶紫 / 绯红** 六种麻将牌背颜色，均可在对局中随时热切换。
-* **四人麻将 & 三人麻将（三麻）完整规则**：支持 **四人东 / 四人南 / 三人东 / 三人南** 四种赛制，涵盖完整日式立直麻将役种（含双倍役满）、精确符番计算、赤宝牌、食断、多种副露组合选择、振听与流局报听公开手牌规则；三麻完整支持 108 张牌山、35,000 点起手、禁吃、**拔北宝牌（Kita）** 与自摸损。
-* **单机 AI 对战 & 局域网联机**：
-  * 单机模式提供入门、标准、雀豪（深度 EV 算法）、雀圣（轻量神经网络）四档 AI 难度，角色拥有各自的打牌风格。
-  * 局域网联机支持同网络下自动发现房间、4 位房号直连、指定 IP 连接与空位 AI 补位，断线后自动由 AI 接管不中断牌局。
-* **贴心辅助、牌谱回放与 AI 复盘分析**：悬停手牌即可联动高亮桌面同种舍牌、副露与宝牌指示牌，实时提示听牌待牌、剩余枚数以及无役 / 振听提醒；支持 **理（自动理牌）/ 和（自动和牌）/ 鸣（不吃碰杠）/ 切（自动摸切）** 快捷辅助；内置 **牌谱回放** 与 **AI 复盘分析**，可逐巡对照 AI 推荐打法、解析恶手与向听进张变化，并配有 6 页图文并茂的日式立直麻将入门指南、战绩统计与 45 役种图鉴。
-* **角色动态演出与声乐氛围**：内置 **十位可玩角色**（包含《无职转生》洛琪希 / 希露菲叶特 / 艾莉丝、《月姬》爱尔奎特·布伦史塔德及其「混沌猫姬」皮肤、《BanG Dream! Ave Mujica》丰川祥子 / 若叶睦 / 三角初华 / 八幡海铃 / 祐天寺若麦、《游戏王》珠泪哀歌族·水仙女人鱼），配备多套外观皮肤、独立表情动画、角色语音（含皮肤专属语音/台词）与满贯 / 役满专属特效演出；背景音乐随对局节奏在惬意爵士夜曲与立直高潮变奏间自然切换。
-* **四语支持**：完整支持 **简体中文 / 繁體中文 / English / 日本語** 实时切换。
+## 规则要点
 
-## 游戏下载
+| 项目 | 规则 |
+| --- | --- |
+| 牌点 | 万/筒/索 1–9 点，风牌字牌各 10 点 |
+| 胡牌门槛 | 1/2 点不能胡；3/4/5 点只能自摸；6 点及以上可点炮可自摸（十三幺 1 点可自摸） |
+| 自摸 | 番数翻倍（可在规则中关闭） |
+| 牌型倍率 | 十三幺底分 +50；豪华七对 / 风一色 / 清一色一条龙 ×4；七对 / 一条龙 / 清一色 ×2（不叠加，取最高） |
+| 报听 | 需要至少一个 6 点以上的听口才能报听，报听后不能换张，点炮时享受对应倍率 |
+| 包胡 | 点炮者尚未报听 → 由他一家包赔三家 |
+| 包杠 | 放杠者尚未报听 → 由他一家包赔杠分 |
+| 过水不胡 | 放过的胡牌整局锁死，其他听口不受影响 |
+| 杠分 | 杠几点算几胡，暗杠翻倍，由三家各付；杠分在结算中单独列出 |
+| 吃牌 | 不允许吃，只能碰、杠 |
+| 赛制 | 一局（单局）/ 四局（东风）/ 八局（南风），支持自选玩法：七对、一条龙、清一色、十三幺、豪华七对、风一色、清一色一条龙 |
 
-前往本仓库的 [Releases 页面](https://github.com/xuda-ye-math/Mahjong/releases)（查看最新 Release Tag）即可直接下载免安装单文件版：
+## 功能
 
-* **Windows**：下载 `NeonMahjongParlor.exe`，双击即可运行。
-* **Linux (`x86_64`)**：下载 `NeonMahjongParlor.x86_64`，赋予可执行权限后运行：
+- **单机 AI 四档**：入门（牌效 + 有效听口即报听）、标准（胡数期望 + 番型导向 + 危险牌防守）、困难（点数 EV + 二步看 + 危险度模型 + 鸣杠 EV）、大师（在困难基础上改用轻量神经网络出牌）。
+- **局域网联机**：同一网络自动发现房间、4 位房号直连、指定 IP 连接；空位可用 AI 补位，玩家掉线后由 AI 接管不中断牌局；难度与玩法由房主建房时确定。
+- **牌谱系统**：每局自动记录为 JSONL（含洗牌种子、四家手牌、全部摸打/鸣牌/报听/胡牌事件），支持局内回放校验、设置页合并导出，可直接用于 AI 训练与复盘。字段说明见 [`docs/patrol_schema.md`](docs/patrol_schema.md)。
+- **辅助与结算**：听牌与剩余枚数提示、危险牌联动高亮、最后一张打出牌强高亮、AI 碰/杠播报；结算页可最小化查看牌桌，并翻开四家手牌复盘；杠分独立显示。
+- **四语言界面**：简体中文 / 繁體中文 / English / 日本語。
+- **三端运行**：Windows 桌面、Android（已签名 APK）、HarmonyOS Next（DevEco 宿主工程）。
 
-```bash
-chmod +x NeonMahjongParlor.x86_64
-./NeonMahjongParlor.x86_64
-```
+## 快速开始（桌面）
 
-## 使用源码运行
+需要 **Godot 4.7.2**（标准版即可，无需 .NET）。
 
-适用于 Linux / macOS 环境，需预先安装 **Godot 4**（推荐 4.7+，确保 `godot` 命令可用）。下载或克隆源码后，在项目根目录执行：
-
-```bash
-git clone https://github.com/xuda-ye-math/Mahjong.git
-cd Mahjong
-godot --headless --path . --import --quit
+```powershell
+# 直接运行
 godot --path .
+
+# 或导出单文件 exe（使用 export_presets.cfg 中的 "Windows Desktop" 预设）
+godot --headless --path . --export-release "Windows Desktop" "dist/山西扣点麻将.exe"
 ```
 
-首次运行先执行 `--import` 导入资源，之后直接运行 `godot --path .` 即可启动游戏。
+### 自动化测试
 
-## 作者
+规则、状态机、AI 与牌谱共 383 项 headless 测试：
 
-Lumi, Ph1z
+```powershell
+godot --headless --path . --script tests/run_tests.gd
+# 期望输出：Passed: 383 | Failed: 0
+```
 
-## 美术
+## 打包移动端
 
-Lumi, Ph1z, Kannon
+### Android
+
+1. 安装 JDK 17 与 Android SDK（build-tools + platform）。
+2. 把官方 `android_source.zip` 解压到 `android/build/`，并在 `android/.build_version` 写入 `4.7.2.stable`。
+3. 确认 `project.godot` 中已开启 `rendering/textures/vram_compression/import_etc2_astc`（Android 导出必需）。
+4. 在 Godot 编辑器设置里指向 JDK / SDK 路径，然后在导出面板使用 `Android` 预设，首次导出前配置自己的 keystore。
+
+```powershell
+godot --headless --path . --export-release "Android" "dist/山西扣点麻将.apk"
+```
+
+### HarmonyOS Next
+
+`port/harmonyos/` 是基于社区 Godot OpenHarmony 导出模板（[oheco/godot](https://github.com/oheco/godot)）的 DevEco Studio 宿主工程：
+
+1. 用 Godot 导出 PCK：`godot --headless --path . --export-pack "Windows Desktop" "dist/ShanxiKoudian.pck"`。
+2. 把 PCK 复制为 `port/harmonyos/entry/src/main/resources/rawfile/template.pck`。
+3. 从模板中取回 `entry/libs/arm64-v8a/libgodot.so`（体积大，未纳入版本库）。
+4. 用 DevEco Studio 打开 `port/harmonyos`，登录华为账号后自动签名，或自行配置签名证书与 Profile，再构建安装。
+
+更细的流程、踩坑记录与重新打包命令见 [`docs/mobile_port.md`](docs/mobile_port.md)。
+
+## 目录结构
+
+| 路径 | 说明 |
+| --- | --- |
+| `src/core/` | 规则内核与逻辑：`shansi_rules.gd`（牌点/番型/胡数/杠分）、`match_engine.gd`（对局状态机）、`ai_player.gd`（三档规则 AI）、`nn_ai_koudian.gd`（大师档网络推理）、`shanten.gd`、`patrol_*.gd`（牌谱记录/重放/导出） |
+| `src/scenes/` | 标题页、牌桌、联机大厅 |
+| `src/ui/` | 3D 牌桌（高清/像素双风格）、设置、角色选择、回放、霓虹风格控件 |
+| `src/autoload/` | 全局单例：设置、对局会话、联机、音效/BGM、统计、国际化 |
+| `data/i18n/` | 四语言文案 |
+| `assets/` | 牌面、角色立绘与语音、BGM、字体、UI 素材 |
+| `tests/` | headless 测试与 GUI 冒烟脚本 |
+| `tools/` | 牌谱重放、训练数据采集、美术资源生成脚本 |
+| `train/` | Python 训练脚本与模型产物（`.venv` 不入库） |
+| `port/harmonyos/` | HarmonyOS Next 宿主工程 |
+| `docs/` | 牌谱格式、移动端移植、训练流程、新增角色说明 |
+
+## 牌谱与 AI 训练
+
+- 牌谱默认写入 `user://patrols/patrols_YYYYMMDD.jsonl`。Windows 在 `%APPDATA%\Godot\app_userdata\山西扣点麻将 · Shanxi Koudian Mahjong\patrols\`；Android/HarmonyOS 在应用私有目录，导出功能会在弹窗里显示完整路径。
+- 格式为一行一局，可直接用于行为克隆、策略评估或作为自对弈的初始数据。
+- 重放校验：`godot --headless --path . --script tools/replay_patrols.gd -- user://patrols`。
+- 训练脚本见 `train/train_policy.py`，流程说明见 [`docs/train.md`](docs/train.md)。
+
+## 已知限制
+
+- 「大师」档的神经网络出牌依赖权重文件 `assets/ai/mahjong_nn_koudian.bin`，仓库未附带该文件；缺失时大师档自动回落到「困难」的规则策略（胡/杠/报听判断不受影响）。
+- HarmonyOS Next 只完成构建验证，尚未在真机上运行验证；签名需自行用 DevEco Studio 完成。
+- 联机为局域网直连，没有公网服务器与账号体系。
+- 仓库不包含构建产物（`dist/`、`export/`）、Android 构建模板与鸿蒙 `libgodot.so`，需按上文自行准备。
 
 ## 致谢
 
-感谢以下优秀开源项目的创作者与社区贡献：
-
-* 麻将牌面矢量底稿：[FluffyStuff/riichi-mahjong-tiles](https://github.com/FluffyStuff/riichi-mahjong-tiles)（CC0 1.0 Public Domain）
-* 像素字体：[TakWolf/fusion-pixel-font](https://github.com/TakWolf/fusion-pixel-font) 与 [TakWolf/ark-pixel-font](https://github.com/TakWolf/ark-pixel-font)（SIL Open Font License 1.1）
-* 标题背景音乐：[Chill Lofi Inspired (Loop Edit) by omfgdude & qubodup](https://opengameart.org/content/chill-lofi-inspired-loop-edit)（CC0 1.0 Public Domain）
-* 对战背景音乐：[Funky Hip-Hop Lofi Jam by OMFGDude](https://opengameart.org/content/funky-hip-hop-lofi-jam)（CC0 1.0 Public Domain）
-* 立直 / 高潮背景音乐：[5 Action Chiptunes by Juhani Junkala](https://opengameart.org/content/5-chiptunes-action)（CC0 1.0 Public Domain）
+- 上游项目 [xuda-ye-math/Mahjong](https://github.com/xuda-ye-math/Mahjong)（Neon Mahjong Parlor）：牌桌渲染、角色演出、联机框架与大部分美术/音频素材来自该项目。
+- 角色形象与语音版权归原作品及素材作者所有，仅供个人学习交流使用。
+- 上游与本仓库均未附带 LICENSE 文件；如需公开分发或商用，请先确认素材授权并补充许可证。

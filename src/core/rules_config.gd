@@ -1,35 +1,42 @@
 class_name RulesConfig
 extends RefCounted
-## Configurable Japanese Riichi Mahjong ruleset supporting both 4-player (Yonma)
-## and 3-player (Sanma) East / South / Single-round formats.
+## 山西扣点（朔州版）规则配置：固定四人、136 张、起始 10000 分、无赤宝牌、无吃。
 
-var match_mode: String = "4p_east"   # "4p_east", "4p_south", "3p_east", "3p_south", "4p_single", "3p_single"
-var player_count: int = 4            # 4 or 3
-var starting_points: int = 25000     # 25000 (4P) or 35000 (3P)
-var kuitan_allowed: bool = true      # Open Tanyao allowed
-var aka_dora_enabled: bool = true    # Red 5m / 5p / 5s (5p & 5s in 3P)
-var abortive_draws_enabled: bool = true
-var bust_ends_match: bool = true     # Tobi (< 0 pts ends match)
+var match_mode: String = "4p_east"   # "4p_single"（一局）/ "4p_east"（四局）/ "4p_south"（八局）
+var player_count: int = 4
+var starting_points: int = 10000
+var kuitan_allowed: bool = false
+var aka_dora_enabled: bool = false
+var abortive_draws_enabled: bool = false
+var bust_ends_match: bool = false
+var shansi_rules: Dictionary = {}
 
 static func from_mode(mode: String) -> RulesConfig:
 	var cfg := RulesConfig.new()
-	cfg.match_mode = mode
-	if mode.begins_with("3p_"):
-		cfg.player_count = 3
-		cfg.starting_points = 35000
+	cfg.shansi_rules = ShanxiRules.default_rules()
+	# 兼容旧设置里的 3p_* / sanma 模式：统一按四人山西扣点处理
+	var m := mode
+	if m.begins_with("3p_"):
+		m = "4p_" + m.substr(3)
+	if m == "single" or m == "4p_single":
+		m = "4p_single"
+	elif m == "4p_south":
+		m = "4p_south"
 	else:
-		cfg.player_count = 4
-		cfg.starting_points = 25000
+		m = "4p_east"
+	cfg.match_mode = m
+	cfg.player_count = 4
+	cfg.starting_points = 10000
 	return cfg
 
 func is_sanma() -> bool:
-	return player_count == 3
+	return false
 
 func max_round_wind() -> int:
-	# 0 = East only, 1 = East + South
-	return 1 if (match_mode == "hanchan" or match_mode == "4p_south" or match_mode == "3p_south") else 0
+	# 0 = 只打东风圈（4 局）；1 = 东风 + 南风（8 局）
+	return 1 if match_mode == "4p_south" else 0
 
 func max_rounds_in_wind() -> int:
-	if match_mode == "single" or match_mode == "4p_single" or match_mode == "3p_single":
+	if match_mode == "4p_single":
 		return 1
-	return player_count
+	return 4

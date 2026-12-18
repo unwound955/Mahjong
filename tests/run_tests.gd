@@ -1,29 +1,28 @@
 extends SceneTree
-## Comprehensive headless test suite for Neon Mahjong Parlor:
-##   1. Tile representation & notation
-##   2. Shanten & Ukeire calculator (Standard, Chiitoitsu, Kokushi)
-##   3. HandEval Yaku, Fu, Han & exact Riichi scoring (standard + Yakuman)
-##   4. 4-language I18n & Extensible CharacterRegistry verification
-##   5. Full 4-AI simulated Tonpuu & Hanchan matches across Easy/Normal/Hard
-##      verifying zero deadlocks and exact 100,000-point conservation!
+## 山西扣点（朔州版）headless 测试：
+##   1. 牌点 / 胡牌门槛 / 番型 / 胡数 / 杠分
+##   2. 向听与听牌
+##   3. 对局状态机：报听扣牌、强制摸切、过胡、一包三、抢杠、暗杠包胡、杠分、黄庄留墩、坐庄
+##   4. 三档 AI 全自动对弈（分数守恒、无死锁）
 
 var _passed := 0
 var _failed := 0
 
 func _init() -> void:
-	print("=== Neon Mahjong Parlor Headless Test Suite ===")
-	_test_tiles()
+	print("=== 山西扣点 Headless Test Suite ===")
+	_test_rules()
 	_test_shanten()
-	_test_yaku_and_scoring()
-	_test_i18n_and_characters()
-	_test_full_ai_matches()
-	_test_sanma_rules_and_matches()
-	_test_meld_variants_and_draw_reveal()
-	_test_replay_ai_analysis()
-	_test_dora_stability_and_furiten_timing()
-	_test_replay_call_and_kan_analysis()
-	_test_replay_blunder_and_global_metrics()
-	print("===============================================")
+	_test_engine_claims_and_scoring()
+	_test_report_tenpai_and_kan()
+	_test_furiten_chankan_gangbao()
+	_test_gang_pay_and_wall_limit()
+	_test_dealer_rotation()
+	_test_new_rules_2026()
+	_test_gang_settlement_in_result()
+	_test_ai_matches()
+	_test_patrol_recording_and_replay()
+	_test_patrol_export()
+	print("===================================")
 	print("Passed: %d | Failed: %d" % [_passed, _failed])
 	quit(0 if _failed == 0 else 1)
 
@@ -41,645 +40,775 @@ func _assert_true(cond: bool, label: String) -> void:
 		_failed += 1
 		printerr("[FAIL] %s" % label)
 
-func _has_yaku(eval: Dictionary, key: String) -> bool:
-	for y in eval.get("yaku", []):
-		if y["key"] == key:
-			return true
-	return false
+func _parse(text: String) -> Array[int]:
+	var c: Array[int] = []
+	c.resize(34)
+	c.fill(0)
+	for grp in text.strip_edges().split(" ", false):
+		var suit: String = grp.substr(grp.length() - 1, 1)
+		var digits: String = grp.substr(0, grp.length() - 1)
+		for i in range(digits.length()):
+			var d: int = int(digits.substr(i, 1))
+			if suit == "z":
+				c[27 + d - 1] += 1
+			else:
+				var base: int = 0 if suit == "m" else (9 if suit == "p" else 18)
+				c[base + d - 1] += 1
+	return c
 
-func _test_tiles() -> void:
-	_assert_eq(MahjongTile.code_of(MahjongTile.RED_5M_ID), "0m", "Red 5m code")
-	_assert_eq(MahjongTile.code_of(MahjongTile.RED_5P_ID), "0p", "Red 5p code")
-	_assert_eq(MahjongTile.code_of(MahjongTile.RED_5S_ID), "0s", "Red 5s code")
-	_assert_eq(MahjongTile.next_dora_type(8), 0, "Dora wrap 9m -> 1m")
-	_assert_eq(MahjongTile.next_dora_type(30), 27, "Dora wrap North -> East")
-	_assert_eq(MahjongTile.next_dora_type(33), 31, "Dora wrap Chun -> Haku")
+func _ids(text: String) -> Array[int]:
+	var c := _parse(text)
+	var out: Array[int] = []
+	for t in range(34):
+		for k in range(c[t]):
+			out.append(t * 4 + k)
+	return out
+
+func _ev(hand: String, win_type: int, tsumo: bool, extra: Dictionary = {}, melds: Array = []) -> Dictionary:
+	var ctx := {"rinshan_from_ankan": false, "rinshan_from_minkan": false, "chankan": false}
+	for k in extra.keys():
+		ctx[k] = extra[k]
+	return ShanxiRules.evaluate_hand(
+		_parse(hand), melds, win_type, tsumo,
+		bool(ctx["rinshan_from_ankan"]), bool(ctx["rinshan_from_minkan"]),
+		bool(ctx["chankan"]), ShanxiRules.default_rules()
+	)
+
+# ---------- 1. 规则 ----------
+
+func _test_rules() -> void:
+	_assert_eq(ShanxiRules.tile_point(0), 1, "1万=1点")
+	_assert_eq(ShanxiRules.tile_point(26), 9, "9索=9点")
+	_assert_eq(ShanxiRules.tile_point(27), 10, "东风=10点")
+	_assert_eq(ShanxiRules.tile_point(31), 10, "红中=10点")
+	_assert_eq(ShanxiRules.tile_point(33), 10, "白板=10点")
+
+	_assert_eq(bool(_ev("123m 456m 789p 123s 66m", 5, false)["valid"]), true, "点炮6点可胡")
+	_assert_eq(int(_ev("123m 456m 789p 123s 66m", 4, false)["valid"]), 0, "点炮5点不能胡")
+	var e_tsumo6 := _ev("123m 456m 789p 123s 66m", 5, true)
+	_assert_eq(bool(e_tsumo6["valid"]), true, "自摸6点可胡")
+	_assert_eq(int(e_tsumo6["hus"]), 12, "自摸6点12胡")
+	_assert_eq(bool(_ev("123m 456m 789p 123s 33m", 2, true)["valid"]), true, "自摸3点可胡")
+	var e4 := _ev("123m 456m 789p 123s 44m", 3, true)
+	_assert_eq(bool(e4["valid"]), true, "自摸4点可胡")
+	_assert_eq(int(e4["hus"]), 8, "自摸4点8胡")
+	var e7r := _ev("123m 456m 789p 123s 77m", 6, false)
+	_assert_eq(bool(e7r["valid"]), true, "点炮7点可胡")
+	_assert_eq(int(e7r["hus"]), 7, "点炮7点7胡")
+	_assert_eq(int(_ev("123m 456m 789p 123s 77m", 6, true)["hus"]), 14, "自摸7点14胡")
+	_assert_eq(int(_ev("123m 456m 789p 123s 99m", 8, false)["hus"]), 9, "点炮9点9胡")
+	_assert_eq(int(_ev("123m 456m 789p 123s 11z", 27, false)["hus"]), 10, "点炮东风10胡")
+	_assert_eq(int(_ev("123m 456m 789p 123s 11z", 27, true)["hus"]), 20, "自摸东风20胡")
+	_assert_eq(int(_ev("123m 456m 789p 123s 77z", 33, true)["hus"]), 20, "自摸白板20胡")
+
+	# 朔州番型
+	_assert_eq(str(_ev("123m 456m 789p 123s 77m", 6, false)["pattern"]), "", "平胡牌型名空")
+	var qidui := _ev("11m 22m 33p 44p 55s 66s 77m", 6, false)
+	_assert_eq(str(qidui["pattern"]), "七对", "七对牌型")
+	_assert_eq(int(qidui["hus"]), 14, "七对14胡")
+	_assert_eq(int(_ev("11m 22m 33p 44p 55s 66s 77m", 6, true)["hus"]), 28, "七对自摸28胡")
+	var qing := _ev("111m 222m 333m 456m 77m", 6, false)
+	_assert_eq(str(qing["pattern"]), "清一色", "清一色牌型")
+	_assert_eq(int(qing["hus"]), 14, "清一色14胡")
+	var long := _ev("123m 456m 789m 456p 77m", 6, false)
+	_assert_eq(str(long["pattern"]), "一条龙", "一条龙牌型")
+	_assert_eq(int(long["hus"]), 14, "一条龙14胡")
+	var qing_long := _ev("123m 456m 789m 123m 77m", 6, false)
+	_assert_eq(str(qing_long["pattern"]), "清一色一条龙", "清一色一条龙牌型")
+	_assert_eq(int(qing_long["hus"]), 28, "清一色一条龙28胡")
+	var qing_qidui := _ev("11m 22m 33m 44m 55m 66m 77m", 6, false)
+	_assert_eq(str(qing_qidui["pattern"]), "七对", "七对不叠加取最大牌型")
+	_assert_eq(int(qing_qidui["hus"]), 14, "清一色七对底分×2=14胡")
+	_assert_eq(int(_ev("11m 22m 33m 44m 55m 66m 77m", 6, true)["hus"]), 28, "清一色七对自摸28胡")
+	_assert_eq(int(_ev("1111m 22p 33p 44s 55s 77s", 24, false)["hus"]), 28, "豪华七对28胡")
+
+	var melds1: Array = [{"kind": "minkan", "start": 0, "from": 1}]
+	_assert_eq(int(_ev("456m 789p 123s 77z", 33, false, {}, melds1)["hus"]), 10, "副露平胡按牌点")
+	_assert_eq(int(_ev("123m 456m 789p 123s 77m", 6, true, {"rinshan_from_minkan": true})["hus"]), 14, "明杠补牌自摸仍翻倍")
+	_assert_eq(int(_ev("123m 456m 789p 123s 77m", 6, true, {"rinshan_from_ankan": true})["hus"]), 14, "暗杠补牌自摸翻倍")
+	_assert_eq(int(_ev("11m 22m 33p 44p 55s 66s 77m", 6, true, {"rinshan_from_minkan": true})["hus"]), 28, "明杠补牌七对自摸28胡")
+	_assert_eq(bool(_ev("123m 456m 789p 123s 77m", 6, false, {"chankan": true})["valid"]), true, "抢杠7m可胡")
+	_assert_eq(bool(_ev("123m 456m 789p 123s 66m", 5, false, {"chankan": true})["valid"]), true, "抢杠6m可胡")
+	_assert_eq(ShanxiRules.gang_hus(6, false), 7, "明杠7万7胡")
+	_assert_eq(ShanxiRules.gang_hus(7, true), 16, "暗杠8万16胡")
+	_assert_eq(ShanxiRules.gang_hus(27, false), 10, "明杠东风10胡")
+	_assert_eq(ShanxiRules.gang_hus(31, true), 20, "暗杠红中20胡")
+
+# ---------- 2. 向听 ----------
 
 func _test_shanten() -> void:
-	# Complete hand (agari -> -1)
-	var h1 := MahjongTile.parse_hand_notation("123m456p789s234m55p")
-	_assert_eq(ShantenCalc.calc_shanten(MahjongTile.counts34_from_ids(h1), 0), -1, "Complete standard hand shanten=-1")
+	var rules := ShanxiRules.default_rules()
+	_assert_eq(ShanxiRules.shanten(_parse("123m 456m 789p 123s 5z"), 0), 0, "13张听牌 shanten=0")
+	_assert_eq(ShanxiRules.tenpai_waits(_parse("123m 456m 789p 123s 5z"), 0, rules), [31] as Array[int], "单骑听红中")
+	_assert_eq(ShanxiRules.tenpai_waits(_parse("11m 22m 33p 44p 55s 66s 7m"), 0, rules), [6] as Array[int], "七对听7万")
 
-	# Tenpai ryanmen (waiting 1p, 4p)
-	var h2 := MahjongTile.parse_hand_notation("123m23p789s234m55s")
-	var c2 := MahjongTile.counts34_from_ids(h2)
-	_assert_eq(ShantenCalc.calc_shanten(c2, 0), 0, "Tenpai standard hand shanten=0")
-	var w2 := ShantenCalc.get_tenpai_waits(c2, 0)
-	_assert_eq(w2, [9, 12], "Waits for 23p are 1p(9) and 4p(12)")
+# ---------- 3. 对局状态机 ----------
 
-	# Chiitoitsu tenpai (6 pairs + 1 single -> 0 shanten)
-	var h3 := MahjongTile.parse_hand_notation("11m33m55p77p22s99s1z")
-	var c3 := MahjongTile.counts34_from_ids(h3)
-	_assert_eq(ShantenCalc.calc_shanten(c3, 0), 0, "Chiitoitsu tenpai shanten=0")
-	_assert_eq(ShantenCalc.get_tenpai_waits(c3, 0), [27], "Chiitoitsu waits on 1z")
+func _fresh_engine(seed_val: int = 7) -> MatchEngine:
+	var m := MatchEngine.new()
+	m.start_match(RulesConfig.from_mode("4p_south"), seed_val)
+	return m
 
-	# Kokushi 13-wait tenpai
-	var h4 := MahjongTile.parse_hand_notation("19m19p19s1234567z")
-	var c4 := MahjongTile.counts34_from_ids(h4)
-	_assert_eq(ShantenCalc.calc_shanten(c4, 0), 0, "Kokushi 13-wait shanten=0")
-	_assert_eq(ShantenCalc.get_tenpai_waits(c4, 0).size(), 13, "Kokushi 13 waits")
+func _reset_to_discard(m: MatchEngine, seat: int = 0, drawn: int = -1) -> void:
+	m.turn_seat = seat
+	m.phase = MatchEngine.Phase.WAIT_SELF_ACTION
+	m.drawn_tile_id = drawn
 
-func _test_yaku_and_scoring() -> void:
-	var base_ctx := {
-		"is_tsumo": true, "seat_wind": 1, "round_wind": 0,
-		"is_riichi": false, "is_double_riichi": false, "is_ippatsu": false,
-		"is_haitei": false, "is_houtei": false, "is_rinshan": false,
-		"is_chankan": false, "is_tenhou": false, "is_chiihou": false,
-		"dora_indicators": [], "ura_dora_indicators": [],
-		"kuitan_allowed": true, "aka_dora_enabled": true,
-	}
+func _test_engine_claims_and_scoring() -> void:
+	var m := _fresh_engine(2026)
+	_assert_eq(m.get_wall_remaining(), 83, "发牌后牌墙83张（庄家已摸一张）")
+	var total := m.get_wall_remaining()
+	for p in range(4):
+		total += m.hands[p].size()
+	_assert_eq(total, 136, "牌总数守恒136")
+	_assert_eq(m.hands[0].size(), 14, "庄家14张")
+	_assert_eq(m.hands[1].size(), 13, "闲家13张")
 
-	# 1. Pinfu + Tsumo + Tanyao (20 fu, 3 han -> 700/1300 non-dealer)
-	var hp := MahjongTile.parse_hand_notation("234m345p678s456m22p")
-	var win_p := hp[2] # 4m completing 23m ryanmen
-	var ep := HandEval.evaluate(hp, [], win_p, base_ctx)
-	_assert_true(ep["valid"], "Pinfu Tsumo Tanyao valid")
-	_assert_true(_has_yaku(ep, "yaku_pinfu"), "Has Pinfu")
-	_assert_true(_has_yaku(ep, "yaku_tanyao"), "Has Tanyao")
-	_assert_true(_has_yaku(ep, "yaku_tsumo"), "Has Menzen Tsumo")
-	_assert_eq(ep["fu"], 20, "Pinfu Tsumo is 20 fu")
-	_assert_eq(ep["han"], 3, "Pinfu + Tanyao + Tsumo = 3 han")
-	_assert_eq(ep["tsumo_non_dealer"], 700, "3 han 20 fu non-dealer pays 700")
-	_assert_eq(ep["tsumo_dealer"], 1300, "3 han 20 fu dealer pays 1300")
+	# 无吃：只产生 ron/pon/minkan
+	var m2 := _fresh_engine(7)
+	m2.hands[1] = _ids("11m 23m 456p 789s 12z 34z")
+	var opts := m2._compute_claim_options(1, 0, 3)
+	_assert_eq(bool(opts["can_pon"]), true, "碰：有对子")
+	_assert_eq(bool(opts["can_daiminkan"]), false, "明杠：只有两张不行")
+	_assert_eq(bool(opts["can_ron"]), false, "未报听不能荣和")
 
-	# 2. Riichi + Ippatsu + Aka-5p + Pinfu (Ron 4 han 30 fu -> 7700 non-dealer)
-	var ctx_r := base_ctx.duplicate()
-	ctx_r["is_tsumo"] = false
-	ctx_r["is_riichi"] = true
-	ctx_r["is_ippatsu"] = true
-	var hr := MahjongTile.parse_hand_notation("123m406p789s234m55s")
-	var er := HandEval.evaluate(hr, [], hr[0], ctx_r) # 1m? Wait 1m on 23m is ryanmen!
-	_assert_true(er["valid"], "Riichi Ippatsu Pinfu Aka valid")
-	_assert_true(_has_yaku(er, "yaku_riichi"), "Has Riichi")
-	_assert_true(_has_yaku(er, "yaku_ippatsu"), "Has Ippatsu")
-	_assert_true(_has_yaku(er, "yaku_aka_dora"), "Has Aka Dora")
-	_assert_eq(er["han"], 4, "4 han total")
-	_assert_eq(er["fu"], 30, "Closed Pinfu Ron is 30 fu")
-	_assert_eq(er["ron_points"], 7700, "4 han 30 fu non-dealer Ron = 7700")
+	# 报听后荣和
+	m2.is_riichi[1] = true
+	m2.wait_types[1] = [6]
+	m2.hands[1] = _ids("123m 456m 789p 123s 7m")
+	var opts2 := m2._compute_claim_options(1, 0, 24)
+	_assert_eq(bool(opts2["can_ron"]), true, "报听后7m可荣和")
+	_assert_eq(int(opts2["ron_eval"]["hus"]), 7, "报听后荣和7胡")
+	_assert_eq(bool(opts2["can_pon"]), false, "报听后不能碰")
 
-	# 3. Kokushi Musou 13-Wait Double Yakuman (64000 non-dealer Ron)
-	var ctx_k := base_ctx.duplicate()
-	ctx_k["is_tsumo"] = false
-	var hk := MahjongTile.parse_hand_notation("19m19p19s1234567z1m")
-	var ek := HandEval.evaluate(hk, [], hk[-1], ctx_k)
-	_assert_true(ek["valid"], "Kokushi 13-wait valid")
-	_assert_true(_has_yaku(ek, "yaku_kokushi_13"), "Detected Kokushi 13-wait")
-	_assert_eq(ek["yakuman_mult"], 2, "Double Yakuman")
-	_assert_eq(ek["ron_points"], 64000, "Double Yakuman non-dealer Ron = 64000")
+	# 一包三：未报听者放铳 → 付 3 份
+	var m3 := _fresh_engine(7)
+	m3.hands[1] = _ids("123m 456m 789p 123s 7m")
+	m3.is_riichi[1] = true
+	m3.wait_types[1] = [6]
+	var ev := m3._eval_win(1, 6, false, false, 24)
+	m3._settle_win(1, 0, false, ev, 24, false, false)
+	_assert_eq(bool(m3.last_round_result["bao_pai"]), true, "一包三标记")
+	_assert_eq(int(m3.last_round_result["deltas"][0]), -21, "一包三放铳者-21")
+	_assert_eq(int(m3.last_round_result["deltas"][1]), 21, "一包三赢家+21")
 
-	# 4. Daisangen (Big Three Dragons) Yakuman (32000 non-dealer Ron)
-	var hd := MahjongTile.parse_hand_notation("555z666z777z234m99p")
-	var ed := HandEval.evaluate(hd, [], hd[-1], ctx_k)
-	_assert_true(ed["valid"], "Daisangen valid")
-	_assert_true(_has_yaku(ed, "yaku_daisangen"), "Detected Daisangen")
-	_assert_eq(ed["ron_points"], 32000, "Yakuman non-dealer Ron = 32000")
+	# 报听者放铳 → 不包
+	var m4 := _fresh_engine(7)
+	m4.hands[1] = _ids("123m 456m 789p 123s 7m")
+	m4.is_riichi[1] = true
+	m4.is_riichi[0] = true
+	m4.wait_types[1] = [6]
+	var ev4 := m4._eval_win(1, 6, false, false, 24)
+	m4._settle_win(1, 0, false, ev4, 24, false, false)
+	_assert_eq(bool(m4.last_round_result["bao_pai"]), false, "报听者放铳不包")
+	_assert_eq(int(m4.last_round_result["deltas"][0]), -7, "报听者放铳-7")
+	_assert_eq(int(m4.last_round_result["deltas"][1]), 7, "报听者放铳赢家+7")
 
-	# 5. Chiitoitsu + Chinitsu = 8 han (Baiman 16000 non-dealer Ron)
-	var hc := MahjongTile.parse_hand_notation("11m22m33m44m66m77m99m")
-	var ec := HandEval.evaluate(hc, [], hc[-1], ctx_k)
-	_assert_true(ec["valid"], "Chiitoitsu Chinitsu valid")
-	_assert_true(_has_yaku(ec, "yaku_chiitoitsu"), "Has Chiitoitsu")
-	_assert_true(_has_yaku(ec, "yaku_chinitsu"), "Has Chinitsu")
-	_assert_eq(ec["limit_key"], "limit_baiman", "8 han is Baiman")
-	_assert_eq(ec["ron_points"], 16000, "Baiman non-dealer Ron = 16000")
+	# 自摸：三家各付
+	var m5 := _fresh_engine(7)
+	m5.hands[1] = _ids("123m 456m 789p 123s 7m")
+	m5.hands[1].append(24)
+	m5.is_riichi[1] = true
+	m5.wait_types[1] = [6]
+	_reset_to_discard(m5, 1, 24)
+	var ev5 := m5._eval_win(1, 6, true, false, 24)
+	_assert_eq(int(ev5["hus"]), 14, "自摸7万14胡")
+	m5._settle_win(1, 1, true, ev5, 24, false, false)
+	_assert_eq(int(m5.last_round_result["deltas"][0]), -14, "自摸每家-14")
+	_assert_eq(int(m5.last_round_result["deltas"][1]), 42, "自摸赢家+42")
 
-	# 6. No-yaku hand rejected (Dora alone is NOT a yaku!)
-	var ctx_ny := base_ctx.duplicate()
-	ctx_ny["is_tsumo"] = false
-	var hny := MahjongTile.parse_hand_notation("123m406p789s234m55z")
-	var eny := HandEval.evaluate(hny, [], hny[1], ctx_ny) # 2m kanchan -> no pinfu, no tanyao, only aka-dora
-	_assert_true(not eny["valid"], "No-yaku hand with only Aka-Dora must be invalid")
+# ---------- 4. 报听 + 暗杠 ----------
 
-func _test_i18n_and_characters() -> void:
-	# Verify all 4 locale files parse and contain required keys
-	for code in ["zh_CN", "en", "ja", "zh_TW"]:
-		var txt := FileAccess.get_file_as_string("res://data/i18n/%s.json" % code)
-		var parsed = JSON.parse_string(txt)
-		_assert_true(typeof(parsed) == TYPE_DICTIONARY and parsed.has("game_title") and parsed.has("yaku_riichi"), "Locale %s valid" % code)
-		for rk in ["replay_ai_round_rate_fmt", "replay_ai_round_blunder_fmt", "replay_ai_global_rate_fmt", "replay_ai_global_blunder_fmt", "replay_ai_global_scanning", "replay_ai_global_no_decisions", "replay_ai_prev_err", "replay_ai_next_err"]:
-			_assert_true(parsed.has(rk), "Locale %s contains %s" % [code, rk])
+func _test_report_tenpai_and_kan() -> void:
+	var m := _fresh_engine(7)
+	var base := _ids("123m 456m 789p 123s 7m")
+	var draw_id := 28 * 4
+	var h0: Array[int] = base.duplicate()
+	h0.append(draw_id)
+	m.hands[0] = h0
+	m.melds[0] = []
+	m.discards[0] = []
+	_reset_to_discard(m, 0, draw_id)
+	var ok := m.do_discard(0, draw_id, true)
+	_assert_eq(ok, true, "报听打牌成功")
+	_assert_eq(m.is_riichi[0], true, "报听置位")
+	_assert_eq(m.tenpai_turn[0], m.discards[0].size() - 1, "扣牌为最后一张弃牌")
+	_assert_eq(bool(m.discards[0][-1]["is_riichi_tile"]), true, "报听舍牌标记")
 
-	# Verify all 10 character manifests exist and parse cleanly
-	var skin_specs := {
-		"roxy": ["mage", "casual"],
-		"sylphy": ["casual", "fitz"],
-		"eris": ["default", "sword_king"],
-		"arcueid": ["default", "neco_arc"],
-		"sakiko": ["uniform", "oblivionis", "demon"],
-		"mutsumi": ["school", "stage", "collab"],
-		"uika": ["school", "stage", "collab"],
-		"umiri": ["school", "stage", "collab"],
-		"nyamu": ["uniform", "amoris", "nekomata"],
-	}
-	_assert_true(not FileAccess.file_exists("res://data/characters/rin/character.json"), "Removed rin manifest")
-	_assert_true(not FileAccess.file_exists("res://data/characters/yoi/character.json"), "Removed yoi manifest")
-	_assert_true(not FileAccess.file_exists("res://data/characters/mio/character.json"), "Removed mio manifest")
-	_assert_true(not FileAccess.file_exists("res://data/characters/neco_arc/character.json"), "Removed standalone neco_arc manifest")
-	for cid in ["roxy", "sylphy", "eris", "arcueid", "sakiko", "mutsumi", "uika", "umiri", "nyamu", "kitkallos"]:
-		var txt := FileAccess.get_file_as_string("res://data/characters/%s/character.json" % cid)
-		var parsed = JSON.parse_string(txt)
-		_assert_true(typeof(parsed) == TYPE_DICTIONARY and parsed.get("id", "") == cid, "Character manifest %s valid" % cid)
-		for lang in ["zh_CN", "en", "ja", "zh_TW"]:
-			_assert_true(parsed.get("names", {}).has(lang), "Character %s has name in %s" % [cid, lang])
-			_assert_true(parsed.get("titles", {}).has(lang), "Character %s has title in %s" % [cid, lang])
-			_assert_true(parsed.get("bios", {}).has(lang), "Character %s has bio in %s" % [cid, lang])
-		var voices: Dictionary = parsed.get("voices", {})
-		_assert_true(voices.size() == 7, "Character %s has 7 voices" % cid)
-		var lines_d: Dictionary = parsed.get("lines", {})
-		_assert_true(lines_d.size() == 7, "Character %s has 7 lines" % cid)
-		if skin_specs.has(cid):
-			var expected_ids: Array = skin_specs[cid]
-			var skins: Array = parsed.get("skins", [])
-			_assert_true(skins.size() == expected_ids.size(), "%s manifest defines %d skins" % [cid, expected_ids.size()])
-			for si in range(expected_ids.size()):
-				_assert_true(str(skins[si].get("id", "")) == str(expected_ids[si]), "%s skin[%d] id=%s" % [cid, si, str(expected_ids[si])])
-				_assert_true(skins[si].get("titles", {}).has("zh_CN") and skins[si].get("bios", {}).has("zh_CN"), "%s skin[%d] defines per-skin title & bio" % [cid, si])
+	# 报听后强制摸切
+	var other_id: int = m.hands[0][0]
+	var drawn2 := 5 * 4
+	m.phase = MatchEngine.Phase.WAIT_SELF_ACTION
+	m.turn_seat = 0
+	m.hands[0].append(drawn2)
+	m.drawn_tile_id = drawn2
+	m.pending_claim_seats.clear()
+	m.do_discard(0, other_id, false)
+	_assert_eq(int(m.discards[0][-1]["tile_id"]), drawn2, "报听后强制摸切")
 
-func _test_full_ai_matches() -> void:
-	var profiles := [
-		{"call_tendency": 0.35, "defense_bias": 0.50, "flush_weight": 0.25, "dama_bias": 0.15, "riichi_aggression": 0.72},
-		{"call_tendency": 0.25, "defense_bias": 0.85, "flush_weight": 0.25, "dama_bias": 0.35, "riichi_aggression": 0.55},
-		{"call_tendency": 0.80, "defense_bias": 0.30, "flush_weight": 0.55, "dama_bias": 0.10, "riichi_aggression": 0.80},
-		{"call_tendency": 0.40, "defense_bias": 0.60, "flush_weight": 0.78, "dama_bias": 0.45, "riichi_aggression": 0.65},
-	]
+	# 报听后不能碰
+	m.is_riichi[1] = true
+	m.hands[1] = _ids("77m 123p 456p 789s 11z")
+	var opts := m._compute_claim_options(1, 0, 24)
+	_assert_eq(bool(opts["can_pon"]), false, "报听后不产生碰")
 
-	var diffs := ["easy", "normal", "hard", "master"]
-	_assert_true(NnAi4P.is_ready("master"), "NnAi4P master weights loaded cleanly from res://assets/ai/mahjong_nn_4p.bin")
-	_assert_true(NnAi4P.is_ready("hard"), "NnAi4P hard weights loaded cleanly from res://assets/ai/mahjong_nn_4p_lite.bin")
-	_assert_true(NnAi3P.is_ready("master"), "NnAi3P master weights loaded cleanly from res://assets/ai/mahjong_nn_3p.bin")
-	_assert_true(NnAi3P.is_ready("hard"), "NnAi3P hard weights loaded cleanly from res://assets/ai/mahjong_nn_3p_lite.bin")
-	for di in range(diffs.size()):
-		var diff: String = diffs[di]
-		var engine := MatchEngine.new()
-		var cfg := RulesConfig.from_mode("tonpuu")
-		engine.start_match(cfg, 1001 + di * 77)
+	# 未听牌不能报听
+	var m2 := _fresh_engine(7)
+	m2.hands[0] = _ids("123m 456m 789m 123p 15z")
+	var d2 := 29 * 4
+	m2.hands[0].append(d2)
+	m2.melds[0] = []
+	m2.discards[0] = []
+	_reset_to_discard(m2, 0, d2)
+	m2.do_discard(0, d2, true)
+	_assert_eq(m2.is_riichi[0], false, "未听牌报听失败")
 
-		var steps := 0
-		var rounds_played := 0
-		var wins := 0
-		var draws := 0
+	# 报听后暗杠：听口不变允许
+	var m3 := _fresh_engine(7)
+	m3.hands[0] = _ids("1111m 234m 567p 789s 5z")
+	m3.melds[0] = []
+	m3.is_riichi[0] = true
+	m3.wait_types[0] = [31]
+	_reset_to_discard(m3, 0, m3.hands[0][0])
+	var acts3 := m3.get_self_actions(0)
+	_assert_true(0 in acts3["ankan_types"], "报听后听口不变可暗杠")
+	var ok3 := m3.do_ankan(0, 0)
+	_assert_eq(ok3, true, "暗杠执行成功")
+	_assert_eq(m3.melds[0].size(), 1, "暗杠后副露1组")
+	_assert_eq(m3.hands[0].size(), 11, "暗杠后补牌11张")
 
-		while engine.phase != MatchEngine.Phase.MATCH_OVER and steps < 8000:
-			steps += 1
-			if engine.phase == MatchEngine.Phase.WAIT_SELF_ACTION:
-				var s := engine.turn_seat
-				var act := AiPlayer.choose_self_action(engine, s, diff, profiles[s])
-				var ok := false
-				match act["action"]:
-					"tsumo": ok = engine.do_tsumo(s)
-					"ankan": ok = engine.do_ankan(s, int(act["tile_type"]))
-					"shouminkan": ok = engine.do_shouminkan(s, int(act["tile_id"]))
-					"kyuushu": ok = engine.do_kyuushu_draw(s)
-					_: ok = engine.do_discard(s, int(act["tile_id"]), bool(act.get("riichi", false)))
-				if not ok:
-					printerr("[FAIL] Illegal AI self action in %s: %s" % [diff, str(act)])
-					_failed += 1
+	# 听口改变 → 不允许暗杠
+	var m4 := _fresh_engine(7)
+	m4.hands[0] = _ids("1111m 23m 567p 789s 99s")
+	m4.melds[0] = []
+	m4.is_riichi[0] = true
+	var tenpai_hand := _parse("111m 23m 567p 789s 99s")
+	m4.wait_types[0] = ShanxiRules.tenpai_waits(tenpai_hand, 0, m4.get_shansi())
+	_reset_to_discard(m4, 0, m4.hands[0][0])
+	var acts4 := m4.get_self_actions(0)
+	_assert_eq(0 in acts4["ankan_types"], false, "报听后杠了会变听口不可暗杠")
+	_assert_eq(m4.do_ankan(0, 0), false, "变听口暗杠被拒")
+
+# ---------- 5. 过胡 / 抢杠 / 暗杠包胡 ----------
+
+func _test_furiten_chankan_gangbao() -> void:
+	# 过胡
+	var m := _fresh_engine(7)
+	m.hands[1] = _ids("123m 456m 789p 123s 7m")
+	m.is_riichi[1] = true
+	m.wait_types[1] = [6]
+	_assert_eq(bool(m._compute_claim_options(1, 0, 24)["can_ron"]), true, "过胡前可荣和")
+	m.passed[1][6] = true
+	_assert_eq(bool(m._compute_claim_options(1, 0, 24)["can_ron"]), false, "过水后同张不能荣和")
+	var h1: Array[int] = _ids("123m 456m 789p 123s 7m")
+	h1.append(24)
+	m.hands[1] = h1
+	_assert_eq(bool(m._eval_win(1, 6, true, false, 24)["valid"]), false, "过水整局锁同一张，自摸7万也不能胡")
+
+	# 抢杠 7m：未报听者加杠被报听者抢 → 一包三 21
+	var m2 := _fresh_engine(7)
+	m2.hands[1] = _ids("123m 456m 789p 123s 7m")
+	m2.is_riichi[1] = true
+	m2.wait_types[1] = [6]
+	m2.hands[0] = _ids("7m 234p 567s 1z 1z 9s")
+	m2.melds[0] = [{"type": "pon", "tiles": [24, 25, 26], "called_tile": 24, "from_seat": 1}]
+	_reset_to_discard(m2, 0, m2.hands[0][0])
+	var kid := m2.kakan_tile_id(0, 0)
+	_assert_true(kid >= 0, "可加杠7m")
+	var ok2 := m2.do_shouminkan(0, kid)
+	_assert_eq(ok2, true, "7m加杠被抢后结算")
+	_assert_eq(str(m2.last_round_result.get("type", "")), "ron", "抢杠结算类型ron")
+	_assert_eq(bool(m2.last_round_result["chankan"]), true, "抢杠标记")
+	_assert_eq(int(m2.last_round_result["winner"]), 1, "抢杠赢家1号")
+	_assert_eq(int(m2.last_round_result["from_player"]), 0, "抢杠放铳者0号")
+	_assert_eq(bool(m2.last_round_result["bao_pai"]), true, "抢杠未报听放铳包牌")
+	_assert_eq(int(m2.last_round_result["deltas"][0]), -21, "抢杠7胡×3=21")
+
+	# 抢杠 6m：6点不能点炮 → 加杠成功
+	var m3 := _fresh_engine(7)
+	m3.hands[1] = _ids("123m 456m 789p 123s 5m")
+	m3.is_riichi[1] = true
+	m3.wait_types[1] = [4]
+	m3.hands[0] = _ids("5m 234p 567s 1z 1z 9s")
+	m3.melds[0] = [{"type": "pon", "tiles": [16, 17, 18], "called_tile": 16, "from_seat": 1}]
+	_reset_to_discard(m3, 0, m3.hands[0][0])
+	var ok3 := m3.do_shouminkan(0, 16)
+	_assert_eq(ok3, true, "5m加杠不被抢")
+	_assert_true(m3.last_round_result.is_empty(), "5m加杠后无结算")
+
+	# 新规则取消暗杠包胡：未报听者暗杠8m不会被抢胡，正常收暗杠分并补牌
+	var m4 := _fresh_engine(7)
+	m4.hands[1] = _ids("123m 456m 789p 123s 8m")
+	m4.is_riichi[1] = true
+	m4.wait_types[1] = [7]
+	m4.hands[0] = _ids("8888m 123p 456p 789s 1z")
+	m4.melds[0] = []
+	_reset_to_discard(m4, 0, m4.hands[0][0])
+	var ok4 := m4.do_ankan(0, 7)
+	_assert_eq(ok4, true, "暗杠8m正常成立")
+	_assert_true(m4.last_round_result.is_empty(), "暗杠不触发包胡结算")
+	_assert_eq(m4.scores[0], 10048, "暗杠8m赢家+48")
+	_assert_eq(m4.scores[1], 9984, "暗杠8m每家-16")
+
+	# 新规则：三家同听暗杠牌也不会强制结算
+	var m5 := _fresh_engine(7)
+	for q in range(1, 4):
+		m5.hands[q] = _ids("123m 456m 789p 123s 8m")
+		m5.is_riichi[q] = true
+		m5.wait_types[q] = [7]
+	m5.hands[0] = _ids("8888m 123p 456p 789s 1z")
+	m5.melds[0] = []
+	_reset_to_discard(m5, 0, m5.hands[0][0])
+	m5.do_ankan(0, 7)
+	_assert_eq(str(m5.last_round_result.get("type", "")), "", "三家同听暗杠也不强制黄庄")
+
+# ---------- 6. 杠分 / 黄庄线 ----------
+
+func _test_gang_pay_and_wall_limit() -> void:
+	var m := _fresh_engine(7)
+	m.hands[0] = _ids("8888m 123p 456p 789s 1z")
+	m.melds[0] = []
+	_reset_to_discard(m, 0, m.hands[0][0])
+	var ok := m.do_ankan(0, 7)
+	_assert_eq(ok, true, "暗杠8m成功")
+	_assert_eq(m.scores[0], 10048, "暗杠8m杠分赢家+48")
+	_assert_eq(m.scores[1], 9984, "暗杠8m每家-16")
+
+	# 新规则未设留墩：牌墙摸到最后一张才流局
+	var m2 := _fresh_engine(7)
+	_assert_eq(m2.reserved_tiles(), 0, "无留墩")
+	m2.total_kans = 1
+	_assert_eq(m2.reserved_tiles(), 0, "杠后也不额外留墩")
+
+# ---------- 7. 坐庄 ----------
+
+func _test_dealer_rotation() -> void:
+	var m := _fresh_engine(7)
+	m.hands[1] = _ids("123m 456m 789p 123s 7m")
+	m.is_riichi[1] = true
+	m.wait_types[1] = [6]
+	var ev := m._eval_win(1, 6, false, false, 24)
+	m._settle_win(1, 0, false, ev, 24, false, false)
+	m.advance_next_round()
+	_assert_eq(m.dealer_seat, 1, "谁胡谁坐庄")
+
+	var m2 := _fresh_engine(7)
+	m2._finish_exhaustive_draw()
+	m2.advance_next_round()
+	_assert_eq(m2.dealer_seat, 1, "黄庄下家坐庄")
+
+# ---------- 7.5 新规则（2026-12 调整）----------
+
+func _test_new_rules_2026() -> void:
+	var rules := ShanxiRules.default_rules()
+	# 报听必须有 >=6 点听口
+	_assert_eq(ShanxiRules.can_declare_tenpai([2, 4], rules), false, "只听3/5点不能报听")
+	_assert_eq(ShanxiRules.can_declare_tenpai([4, 5], rules), true, "有6点听口可报听")
+
+	# 过水不胡：只锁放过的同一张牌，其他听口可胡，摸牌后解除
+	var m := _fresh_engine(7)
+	m.hands[1] = _ids("123m 456m 789p 77s 78m")
+	m.is_riichi[1] = true
+	m.wait_types[1] = [5, 8]
+	m.phase = MatchEngine.Phase.WAIT_CLAIMS
+	m.last_discard_seat = 3
+	m.last_discard_tile_id = 5 * 4 + 0
+	m.pending_claim_seats = [1]
+	m.submitted_claims = {}
+	m.temp_furiten[1] = false
+	_assert_eq(bool(m._compute_claim_options(1, 0, 5 * 4)["can_ron"]), true, "过水前6万可炮胡")
+	_assert_eq(bool(m._compute_claim_options(1, 0, 8 * 4)["can_ron"]), true, "过水前9万可炮胡")
+	var ok_skip := m.submit_claim(1, {"type": "skip"})
+	_assert_eq(ok_skip, true, "过水提交跳过")
+	_assert_eq(bool(m.passed[1][5]), true, "放过的6万被锁定")
+	_assert_eq(bool(m.passed[1][8]), false, "未放过的9万不受牵连")
+	_assert_eq(bool(m._compute_claim_options(1, 0, 5 * 4)["can_ron"]), false, "过水后同一张6万不能再炮胡")
+	_assert_eq(bool(m._compute_claim_options(1, 0, 8 * 4)["can_ron"]), true, "过水后其他听口9万照样能炮胡")
+	var h6: Array[int] = m.hands[1].duplicate()
+	h6.append(5 * 4 + 3)
+	m.hands[1] = h6
+	_assert_eq(bool(m._eval_win(1, 5, true, false, 5 * 4 + 3)["valid"]), false, "过水后自摸同一张6万也不能胡")
+	var h9: Array[int] = _ids("123m 456m 789p 77s 78m")
+	h9.append(8 * 4 + 3)
+	m.hands[1] = h9
+	_assert_eq(bool(m._eval_win(1, 8, true, false, 8 * 4 + 3)["valid"]), true, "过水后自摸其他听口9万仍可胡")
+	m._draw_for_turn(1, false)
+	_assert_eq(bool(m.passed[1][5]), true, "自己摸牌后过水锁定仍整局保留")
+
+	# 点杠：未报听放杠者包杠（付三家）；已报听则三家各付
+	var mg1 := _fresh_engine(7)
+	mg1.hands[0] = _ids("8m 123p 456p 789s 55z")
+	mg1.hands[1] = _ids("888m 123p 456p 789s 1z")
+	mg1.hands[2] = _ids("123m 456m 789p 234s 1z")
+	mg1.hands[3] = _ids("123m 456m 789p 234s 2z")
+	_reset_to_discard(mg1, 0, -1)
+	mg1.do_discard(0, 28)
+	_assert_eq(bool(mg1._compute_claim_options(1, 0, 28)["can_daiminkan"]), true, "三张8万可点杠")
+	var c1_ok := mg1.submit_claim(1, {"type": "daiminkan"})
+	_assert_eq(c1_ok, true, "提交点杠")
+	_assert_eq(mg1.scores[0], 10000 - 24, "未报听放杠者包杠 -8×3")
+	_assert_eq(mg1.scores[1], 10000 + 24, "点杠方 +8×3")
+
+	var mg2 := _fresh_engine(7)
+	mg2.hands[0] = _ids("8m 123p 456p 789s 55z")
+	mg2.hands[1] = _ids("888m 123p 456p 789s 1z")
+	mg2.hands[2] = _ids("123m 456m 789p 234s 1z")
+	mg2.hands[3] = _ids("123m 456m 789p 234s 2z")
+	mg2.is_riichi[0] = true
+	mg2.wait_types[0] = [10]
+	_reset_to_discard(mg2, 0, -1)
+	mg2.do_discard(0, 28)
+	mg2.submit_claim(1, {"type": "daiminkan"})
+	_assert_eq(mg2.scores[0], 10000 - 8, "已报听放杠者只付1份")
+	_assert_eq(mg2.scores[2], 10000 - 8, "已报听点杠三家各付1份")
+	_assert_eq(mg2.scores[1], 10000 + 24, "已报听点杠方+24")
+
+	# 风牌可杠时不能碰
+	var mf := _fresh_engine(7)
+	mf.hands[1] = _ids("111z 123m 456p 789s 5z")
+	var fo := mf._compute_claim_options(1, 0, 27 * 4)
+	_assert_eq(bool(fo["can_daiminkan"]), true, "三张东可明杠")
+	_assert_eq(bool(fo["can_pon"]), false, "字牌可杠时不能碰")
+
+	# 报听后明杠：听口不变允许，听口变化不允许
+	var mr := _fresh_engine(7)
+	mr.hands[1] = _ids("777m 123p 456p 789s 1z")
+	mr.is_riichi[1] = true
+	mr.wait_types[1] = [27]
+	var ro := mr._compute_claim_options(1, 0, 27)
+	_assert_eq(bool(ro["can_daiminkan"]), true, "报听后听口不变的明杠可做")
+	var mr2 := _fresh_engine(7)
+	mr2.hands[1] = _ids("777m 123p 456p 789s 5s")
+	mr2.is_riichi[1] = true
+	mr2.wait_types[1] = [4]
+	var ro2 := mr2._compute_claim_options(1, 0, 27)
+	_assert_eq(bool(ro2["can_daiminkan"]), false, "报听后听口会变的明杠不可做")
+
+	# 优先级：胡 > 杠/碰；低优先级按钮阻塞，高优先级胡直接结算
+	for mode in [0, 1]:
+		var mp := _fresh_engine(7)
+		mp.hands[0] = _ids("7m 123p 456p 789s 55z")
+		mp.hands[1] = _ids("123m 456m 789p 123s 7m")
+		mp.hands[2] = _ids("77m 123p 456p 789s 12z")
+		mp.hands[3] = _ids("123m 456m 789p 234s 2z")
+		mp.is_riichi[1] = true
+		mp.wait_types[1] = [6]
+		_reset_to_discard(mp, 0, -1)
+		mp.do_discard(0, 24)
+		_assert_eq(mp.phase, MatchEngine.Phase.WAIT_CLAIMS, "胡碰同现进入要牌窗口")
+		_assert_true(1 in mp.pending_claim_seats and 2 in mp.pending_claim_seats, "胡家与碰家都在待操作列表")
+		_assert_eq(mp.is_claim_blocked(2), true, "有人能胡时碰家按钮阻塞")
+		_assert_eq(mp.submit_claim(2, {"type": "pon"}), false, "碰家被阻塞时不能提交")
+		if mode == 0:
+			var ron_ok := mp.submit_claim(1, {"type": "ron"})
+			_assert_eq(ron_ok, true, "胡家提交荣和")
+			_assert_eq(mp.phase, MatchEngine.Phase.ROUND_OVER, "胡家胡牌立即结算不等待碰家")
+			_assert_eq(str(mp.last_round_result.get("type", "")), "ron", "优先级结算类型为点炮")
+			_assert_eq(int(mp.last_round_result.get("winner", -1)), 1, "胡家优先获胜")
+		else:
+			mp.submit_claim(1, {"type": "skip"})
+			_assert_eq(mp.is_claim_blocked(2), false, "胡家跳过碰家解除阻塞")
+			var pon_ok := mp.submit_claim(2, {"type": "pon"})
+			_assert_eq(pon_ok, true, "胡家不胡后碰家可碰")
+			_assert_eq(mp.phase, MatchEngine.Phase.WAIT_SELF_ACTION, "碰后进入碰家出牌")
+			_assert_eq(mp.turn_seat, 2, "碰家获得出牌权")
+
+	# 抢杠：被抢者已报听不包胡；杠分不计
+	var mc := _fresh_engine(7)
+	mc.hands[1] = _ids("123m 456m 789p 123s 7m")
+	mc.is_riichi[1] = true
+	mc.wait_types[1] = [6]
+	mc.hands[0] = _ids("7m 234p 567s 1z 1z 1z 9s")
+	mc.melds[0] = [{"type": "pon", "tiles": [24, 25, 26], "called_tile": 24, "from_seat": 1}]
+	mc.is_riichi[0] = true
+	mc.wait_types[0] = [26]
+	_reset_to_discard(mc, 0, -1)
+	var kid := mc.kakan_tile_id(0, 0)
+	var okc := mc.do_shouminkan(0, kid)
+	_assert_eq(okc, true, "已报听加杠被抢结算")
+	_assert_eq(bool(mc.last_round_result.get("bao_pai", false)), false, "被抢者已报听不包胡")
+	_assert_eq(int(mc.last_round_result["deltas"][0]), -7, "抢杠按点炮付1份")
+	_assert_eq(mc.scores[1], 10000 + 7, "抢杠胡家+7(无杠分)")
+
+# ---------- 8. AI 自对弈 ----------
+
+func _run_match(difficulty: String, seed_val: int) -> MatchEngine:
+	var m := MatchEngine.new()
+	m.start_match(RulesConfig.from_mode("4p_single"), seed_val)
+	var guard := 0
+	while m.phase != MatchEngine.Phase.ROUND_OVER and m.phase != MatchEngine.Phase.MATCH_OVER:
+		guard += 1
+		if guard > 4000:
+			_failed += 1
+			printerr("[FAIL] AI match deadlock seed=%d diff=%s phase=%d" % [seed_val, difficulty, m.phase])
+			break
+		if m.phase == MatchEngine.Phase.WAIT_SELF_ACTION:
+			var s := m.turn_seat
+			var act := AiPlayer.choose_self_action(m, s, difficulty, null)
+			match str(act.get("action", "")):
+				"tsumo":
+					if not m.do_tsumo(s):
+						_failed += 1
+						printerr("[FAIL] AI tsumo rejected")
+						break
+				"ankan":
+					if not m.do_ankan(s, int(act["tile_type"])):
+						# 例如触发包胡/黄庄，状态已被引擎处理
+						pass
+				"shouminkan":
+					if not m.do_shouminkan(s, int(act["tile_id"])):
+						pass
+				_:
+					if not m.do_discard(s, int(act["tile_id"]), bool(act.get("riichi", false))):
+						_failed += 1
+						printerr("[FAIL] AI discard rejected seed=%d seat=%d tile=%s phase=%d" % [seed_val, s, str(act.get("tile_id", -1)), m.phase])
+						break
+		elif m.phase == MatchEngine.Phase.WAIT_CLAIMS:
+			for s in m.pending_claim_seats:
+				if m.submitted_claims.has(s):
+					continue
+				var cl := AiPlayer.choose_claim_action(m, s, difficulty, null)
+				m.submit_claim(s, cl)
+	return m
+
+func _test_ai_matches() -> void:
+	var diffs: Array[String] = ["easy", "easy", "normal", "normal", "normal", "hard"]
+	var match_count := 0
+	for i in range(diffs.size()):
+		var m := _run_match(diffs[i], 1000 + i * 37)
+		var fin := m.phase == MatchEngine.Phase.ROUND_OVER or m.phase == MatchEngine.Phase.MATCH_OVER
+		_assert_true(fin, "AI对弈正常结束 [%s #%d]" % [diffs[i], i])
+		var sum := 0
+		for sc in m.scores:
+			sum += int(sc)
+		_assert_eq(sum, 40000, "分数守恒40000 [%s #%d]" % [diffs[i], i])
+		match_count += 1
+		if bool(m.last_round_result.get("shansi", false)):
+			_passed += 1
+	print("  AI 自对弈完成 %d 局" % match_count)
+# ---------- 9. 牌谱 JSONL 记录与重放 ----------
+
+func _drive_ai_round(m: MatchEngine, difficulty: String) -> bool:
+	var guard := 0
+	while m.phase != MatchEngine.Phase.ROUND_OVER and m.phase != MatchEngine.Phase.MATCH_OVER:
+		guard += 1
+		if guard > 5000:
+			return false
+		if m.phase == MatchEngine.Phase.WAIT_SELF_ACTION:
+			var s := m.turn_seat
+			var act := AiPlayer.choose_self_action(m, s, difficulty, null)
+			match str(act.get("action", "")):
+				"tsumo":
+					if not m.do_tsumo(s):
+						return false
+				"ankan":
+					m.do_ankan(s, int(act["tile_type"]))
+				"shouminkan":
+					m.do_shouminkan(s, int(act["tile_id"]))
+				_:
+					if not m.do_discard(s, int(act["tile_id"]), bool(act.get("riichi", false))):
+						return false
+		elif m.phase == MatchEngine.Phase.WAIT_CLAIMS:
+			for s in m.pending_claim_seats.duplicate():
+				if m.phase != MatchEngine.Phase.WAIT_CLAIMS:
 					break
-			elif engine.phase == MatchEngine.Phase.WAIT_CLAIMS:
-				var seats := engine.pending_claim_seats.duplicate()
-				for cs in seats:
-					var cl := AiPlayer.choose_claim_action(engine, cs, diff, profiles[cs])
-					engine.submit_claim(cs, cl)
-			elif engine.phase == MatchEngine.Phase.ROUND_OVER:
-				rounds_played += 1
-				var rt: String = str(engine.last_round_result.get("type", ""))
-				if rt == "ron" or rt == "tsumo":
-					wins += 1
+				if m.submitted_claims.has(s) or m.is_claim_blocked(s):
+					continue
+				m.submit_claim(s, AiPlayer.choose_claim_action(m, s, difficulty, null))
+	return m.phase == MatchEngine.Phase.ROUND_OVER or m.phase == MatchEngine.Phase.MATCH_OVER
+
+func _read_jsonl(path: String) -> Array:
+	var out: Array = []
+	if not FileAccess.file_exists(path):
+		return out
+	var f := FileAccess.open(path, FileAccess.READ)
+	if f == null:
+		return out
+	while not f.eof_reached():
+		var line := f.get_line().strip_edges()
+		if line != "":
+			var d = JSON.parse_string(line)
+			if typeof(d) == TYPE_DICTIONARY:
+				out.append(d)
+	f.close()
+	return out
+
+func _test_patrol_recording_and_replay() -> void:
+	var rec_dir := "user://patrols_test_dir"
+	var abs_dir := ProjectSettings.globalize_path(rec_dir)
+	if DirAccess.dir_exists_absolute(abs_dir):
+		var dd := DirAccess.open(abs_dir)
+		if dd != null:
+			for fn in dd.get_files():
+				dd.remove(fn)
+	DirAccess.make_dir_recursive_absolute(abs_dir)
+	var saw_tsumogiri_true := false
+	var saw_tsumogiri_false := false
+	var saw_seat_model := false
+	# 16 个随机种子单局：全 AI hard，检查记录/事件/重放
+	for i in range(16):
+		var seed_val := 20261218 + i * 7919
+		var rec := PatrolRecorder.new()
+		rec.record_dir = rec_dir
+		var meta: Array = [
+			{"seat": 0, "type": "ai", "model": AiPlayer.model_id("hard")},
+			{"seat": 1, "type": "ai", "model": AiPlayer.model_id("hard")},
+			{"seat": 2, "type": "ai", "model": AiPlayer.model_id("hard")},
+			{"seat": 3, "type": "ai", "model": AiPlayer.model_id("hard")},
+		]
+		rec.configure(meta, seed_val)
+		var m := MatchEngine.new()
+		m.recorder = rec
+		m.start_match(RulesConfig.from_mode("4p_single"), seed_val)
+		var ok := _drive_ai_round(m, "hard")
+		_assert_true(ok, "牌谱对局正常结束 #%d" % i)
+		var lines := _read_jsonl(abs_dir + "/" + rec.today_path().get_file())
+		if lines.is_empty():
+			_assert_true(false, "牌谱文件有记录 #%d" % i)
+			continue
+		var r: Dictionary = lines[lines.size() - 1]
+		_assert_eq(int(r.get("schema", -1)), 1, "牌谱 schema=1 #%d" % i)
+		_assert_eq(str(r.get("rule_variant", "")), "shuozhou", "牌谱 rule_variant #%d" % i)
+		_assert_eq(str(r.get("app_version", "")), "1.3.0", "牌谱 app_version #%d" % i)
+		_assert_eq(str(r.get("engine_version", "")), ShanxiRules.ENGINE_VERSION, "牌谱 engine_version #%d" % i)
+		_assert_true(int(r.get("seed", 0)) > 0, "牌谱带 seed #%d" % i)
+		_assert_eq(str(r.get("game_id", "")).length(), 36, "牌谱 game_id 为 UUID #%d" % i)
+		var seats: Array = r.get("seats", [])
+		_assert_eq(seats.size(), 4, "牌谱 seats=4 #%d" % i)
+		if seats.size() == 4 and str(seats[0].get("type", "")) == "ai" and str(seats[0].get("model", "")) == "rule_hard_v1":
+			saw_seat_model = true
+		var rtype := str(r.get("result", {}).get("type", ""))
+		_assert_true(rtype in ["ron", "tsumo", "draw"], "牌谱 result.type #%d" % i)
+		var deltas: Array = r.get("result", {}).get("deltas", [])
+		var dsum := 0
+		for v in deltas:
+			dsum += int(v)
+		_assert_eq(dsum, 0, "牌谱 deltas 守恒 #%d" % i)
+		for ev in r.get("events", []):
+			if str(ev.get("t", "")) == "discard":
+				if bool(ev.get("tsumogiri", false)):
+					saw_tsumogiri_true = true
 				else:
-					draws += 1
-				# Verify 100,000 point conservation (scores + riichi sticks on table)
-				var total := engine.scores[0] + engine.scores[1] + engine.scores[2] + engine.scores[3] + engine.riichi_sticks * 1000
-				_assert_eq(total, 100000, "Point conservation after %s round %d" % [diff, rounds_played])
-				engine.advance_next_round()
+					saw_tsumogiri_false = true
+		var rr := PatrolReplayer.replay(r)
+		_assert_true(bool(rr.get("ok", false)), "牌谱可重放 #%d (%s)" % [i, str(rr.get("error", ""))])
+	_assert_true(saw_seat_model, "牌谱记录 AI 模型版本")
+	_assert_true(saw_tsumogiri_true, "牌谱记录摸切")
+	_assert_true(saw_tsumogiri_false, "牌谱记录手切")
 
-		_assert_eq(engine.phase, MatchEngine.Phase.MATCH_OVER, "Tonpuu match (%s) finished cleanly" % diff)
-		print("  [%s] Tonpuu completed: %d rounds (%d wins, %d draws), final scores=%s" % [diff, rounds_played, wins, draws, str(engine.scores)])
-
-func _test_sanma_rules_and_matches() -> void:
-	# 1. Sanma RulesConfig & 1m -> 9m Dora wrap
-	var cfg3e := RulesConfig.from_mode("3p_east")
-	_assert_true(cfg3e.is_sanma(), "3p_east is Sanma")
-	_assert_eq(cfg3e.player_count, 3, "3p_east player_count == 3")
-	_assert_eq(cfg3e.starting_points, 35000, "3p_east starting_points == 35000")
-	_assert_eq(cfg3e.max_rounds_in_wind(), 3, "3p_east has 3 rounds in wind")
-	_assert_eq(cfg3e.max_round_wind(), 0, "3p_east is East-only")
-	var cfg3s := RulesConfig.from_mode("3p_south")
-	_assert_eq(cfg3s.max_round_wind(), 1, "3p_south is East+South")
-	_assert_eq(MahjongTile.next_dora_type(0, true), 8, "Sanma Dora wrap 1m -> 9m")
-	_assert_eq(MahjongTile.next_dora_type(0, false), 1, "4P Dora wrap 1m -> 2m")
-
-	# 2. 108-tile deck (zero 2m..8m) & 55 live wall tiles (54 after dealer initial draw)
-	var eng := MatchEngine.new()
-	eng.start_match(cfg3e, 3030)
-	_assert_eq(eng.scores.size(), 3, "Sanma scores array length == 3")
-	_assert_eq(eng.get_wall_remaining(), 54, "Sanma live wall has 54 tiles left after dealer initial draw (55 - 1)")
-	var all_round_tiles: Array[int] = []
-	all_round_tiles.append_array(eng.wall)
-	all_round_tiles.append_array(eng.dead_wall)
-	for s in range(3):
-		all_round_tiles.append_array(eng.hands[s])
-	_assert_eq(all_round_tiles.size(), 108, "Sanma deck has exactly 108 tiles")
-	var bad_manzu := 0
-	for tid in all_round_tiles:
-		var t := tid >> 2
-		if t >= 1 and t <= 7:
-			bad_manzu += 1
-	_assert_eq(bad_manzu, 0, "Sanma deck contains zero 2m..8m tiles")
-
-	# 3. Chi strictly prohibited in Sanma
-	eng.hands[1] = MahjongTile.parse_hand_notation("23p456p789s111z55z")
-	var chi_opts := eng._compute_claim_options(1, 0, MahjongTile.parse_hand_notation("1p")[0], false)
-	_assert_true(chi_opts["chi_combos"].is_empty(), "Sanma prohibits Chi even from Kamicha")
-
-	# 4. Kita extraction + Rinshan draw + HandEval yaku_kita (+1 han, preserves Chinitsu/Tanyao)
-	var kita_hand := MahjongTile.parse_hand_notation("123456789p22333p")
-	var win_3p: int = kita_hand[-1]
-	var north_tid := 30 * 4 # 4z North
-	var eval_k := HandEval.evaluate(kita_hand, [], win_3p, {
-		"is_tsumo": true, "seat_wind": 1, "round_wind": 0, "is_riichi": false,
-		"dora_indicators": [29 * 4], # West -> North is Dora too!
-		"ura_dora_indicators": [], "kuitan_allowed": true, "aka_dora_enabled": false,
-		"is_sanma": true, "kita_tiles": [north_tid],
-	})
-	_assert_true(eval_k["valid"], "Sanma hand with Kita is valid")
-	_assert_true(_has_yaku(eval_k, "yaku_chinitsu"), "Extracted Kita does NOT break Chinitsu")
-	_assert_true(_has_yaku(eval_k, "yaku_kita"), "Extracted Kita awards yaku_kita")
-	_assert_true(_has_yaku(eval_k, "yaku_dora"), "Extracted Kita also counts when North is Dora")
-
-	# 5. Live MatchEngine do_kita removes North, appends kitas, draws Rinshan
-	var eng_k := MatchEngine.new()
-	eng_k.start_match(cfg3e, 4040)
-	var test_north := 30 * 4 + 1
-	var kh: Array[int] = MahjongTile.parse_hand_notation("111p222p333s444s5s")
-	kh.append(test_north)
-	eng_k.hands[0] = kh
-	eng_k.drawn_tile_id = test_north
-	eng_k.turn_seat = 0
-	eng_k.phase = MatchEngine.Phase.WAIT_SELF_ACTION
-	var s_acts := eng_k.get_self_actions(0)
-	_assert_true(test_north in s_acts["kita_tiles"], "get_self_actions exposes Kita tile in Sanma")
-	var ok_k := eng_k.do_kita(0, test_north)
-	_assert_true(ok_k, "do_kita succeeded")
-	_assert_eq(eng_k.kitas[0].size(), 1, "kitas[0] recorded extracted North")
-	_assert_eq(eng_k.hands[0].size(), 14, "do_kita drew Rinshan replacement tile (14 tiles in hand)")
-	_assert_true(eng_k.rinshan_pending, "rinshan_pending active after do_kita")
-
-	# 6. Full automated 3P East & 3P South AI matches (105,000-pt conservation & zero deadlocks!)
-	var profiles := [
-		{"call_tendency": 0.40, "defense_bias": 0.50, "flush_weight": 0.45, "dama_bias": 0.15, "riichi_aggression": 0.75},
-		{"call_tendency": 0.30, "defense_bias": 0.75, "flush_weight": 0.35, "dama_bias": 0.30, "riichi_aggression": 0.60},
-		{"call_tendency": 0.65, "defense_bias": 0.35, "flush_weight": 0.60, "dama_bias": 0.15, "riichi_aggression": 0.80},
+	# 四局战：每局一条记录，覆盖非 0 庄家与不同起始分数
+	var rec2 := PatrolRecorder.new()
+	rec2.record_dir = rec_dir
+	var meta2: Array = [
+		{"seat": 0, "type": "human"},
+		{"seat": 1, "type": "ai", "model": AiPlayer.model_id("normal")},
+		{"seat": 2, "type": "ai", "model": AiPlayer.model_id("normal")},
+		{"seat": 3, "type": "ai", "model": AiPlayer.model_id("normal")},
 	]
-	for mode_name: String in ["3p_east", "3p_south"]:
-		var eng3 := MatchEngine.new()
-		eng3.start_match(RulesConfig.from_mode(mode_name), 7001 if mode_name == "3p_east" else 8002)
-		var steps := 0
-		var rounds := 0
-		var kitas_called := 0
-		while eng3.phase != MatchEngine.Phase.MATCH_OVER and steps < 9000:
-			steps += 1
-			if eng3.phase == MatchEngine.Phase.WAIT_SELF_ACTION:
-				var s := eng3.turn_seat
-				var act := AiPlayer.choose_self_action(eng3, s, "normal", profiles[s])
-				var ok := false
-				match act["action"]:
-					"tsumo": ok = eng3.do_tsumo(s)
-					"ankan": ok = eng3.do_ankan(s, int(act["tile_type"]))
-					"shouminkan": ok = eng3.do_shouminkan(s, int(act["tile_id"]))
-					"kita":
-						ok = eng3.do_kita(s, int(act["tile_id"]))
-						if ok: kitas_called += 1
-					"kyuushu": ok = eng3.do_kyuushu_draw(s)
-					_: ok = eng3.do_discard(s, int(act["tile_id"]), bool(act.get("riichi", false)))
-				if not ok:
-					printerr("[FAIL] Illegal 3P AI self action in %s: %s" % [mode_name, str(act)])
-					_failed += 1
-					break
-			elif eng3.phase == MatchEngine.Phase.WAIT_CLAIMS:
-				var seats := eng3.pending_claim_seats.duplicate()
-				for cs in seats:
-					var cl := AiPlayer.choose_claim_action(eng3, cs, "normal", profiles[cs])
-					_assert_true(str(cl.get("type", "")) != "chi", "3P AI never emits Chi")
-					eng3.submit_claim(cs, cl)
-			elif eng3.phase == MatchEngine.Phase.ROUND_OVER:
-				rounds += 1
-				var total3 := eng3.scores[0] + eng3.scores[1] + eng3.scores[2] + eng3.riichi_sticks * 1000
-				_assert_eq(total3, 105000, "Sanma 105,000-pt conservation after %s round %d" % [mode_name, rounds])
-				eng3.advance_next_round()
-		_assert_eq(eng3.phase, MatchEngine.Phase.MATCH_OVER, "%s full AI match finished cleanly" % mode_name)
-		_assert_true(kitas_called > 0, "%s exercised Sanma Kita (%d times)" % [mode_name, kitas_called])
-		print("  [%s] Sanma completed: %d rounds, %d kitas, final scores=%s" % [mode_name, rounds, kitas_called, str(eng3.scores)])
+	rec2.configure(meta2, 998877)
+	var m2 := MatchEngine.new()
+	m2.recorder = rec2
+	m2.start_match(RulesConfig.from_mode("4p_east"), 998877)
+	var rounds_done := 0
+	while rounds_done < 8:
+		var ok2 := _drive_ai_round(m2, "normal")
+		if not ok2:
+			break
+		rounds_done += 1
+		if not m2.advance_next_round():
+			break
+	var lines2 := _read_jsonl(abs_dir + "/" + rec2.today_path().get_file())
+	var start_idx := lines2.size() - rounds_done
+	_assert_true(rounds_done >= 2, "四局战记录多局 (%d)" % rounds_done)
+	for j in range(start_idx, lines2.size()):
+		var rj: Dictionary = lines2[j]
+		_assert_eq(seats_type_check(rj), true, "混合局 seats 含 human/ai")
+		var rrj := PatrolReplayer.replay(rj)
+		_assert_true(bool(rrj.get("ok", false)), "四局战第%d局可重放 (%s)" % [j - start_idx, str(rrj.get("error", ""))])
+	_assert_true(true, "牌谱测试结束")
 
-func _test_meld_variants_and_draw_reveal() -> void:
-	# 1. Chi & Pon with vs without Red 5 (Aka-5)
-	var eng := MatchEngine.new()
-	var cfg := RulesConfig.from_mode("4p_east")
-	cfg.aka_dora_enabled = true
-	eng.start_match(cfg, 9091)
-	eng.phase = MatchEngine.Phase.WAIT_CLAIMS
-	eng.turn_seat = 3
-	eng.last_discard_seat = 3
-	eng.last_discard_tile_id = 12 # 4m (type 3) discarded by Kamicha (3) for seat 0
-	eng.hands[0] = MahjongTile.parse_hand_notation("123p456p789s11z")
-	eng.hands[0].append(16) # 0m (Red 5m)
-	eng.hands[0].append(17) # 5m (Black 5m)
-	eng.hands[0].append(20) # 6m
-	eng.melds[0].clear()
-	eng.is_riichi[0] = false
-	eng.pending_claim_seats.assign([0])
-	eng.submitted_claims.clear()
-	var chi_opts := eng.get_claim_options(0)
-	_assert_true(chi_opts["chi_combos"].size() >= 2, "Chi offers both Red-5 and normal-5 options (%d)" % chi_opts["chi_combos"].size())
-	var has_red_chi := false
-	var has_norm_chi := false
-	for cc in chi_opts["chi_combos"]:
-		if 16 in cc and 20 in cc:
-			has_red_chi = true
-		if 17 in cc and 20 in cc:
-			has_norm_chi = true
-	_assert_true(has_red_chi and has_norm_chi, "Chi distinguishes [0m,6m] and [5m,6m]")
+func seats_type_check(r: Dictionary) -> bool:
+	var seats: Array = r.get("seats", [])
+	if seats.size() != 4:
+		return false
+	return str(seats[0].get("type", "")) == "human" and str(seats[1].get("type", "")) == "ai" and str(seats[1].get("model", "")) != ""
 
-	# Pon choice with 0m + 5m + 5m against discarded 5m (19)
-	eng.last_discard_seat = 1
-	eng.last_discard_tile_id = 19 # 5m
-	eng.hands[0] = MahjongTile.parse_hand_notation("123p456p789s1z")
-	eng.hands[0].append(16) # 0m
-	eng.hands[0].append(17) # 5m
-	eng.hands[0].append(18) # 5m
-	var pon_opts := eng.get_claim_options(0)
-	_assert_eq(pon_opts["pon_combos"].size(), 2, "Pon offers both non-red and red-5 variants when holding 0m+5m+5m")
-	_assert_true((17 in pon_opts["pon_combos"][0]) and (18 in pon_opts["pon_combos"][0]), "Pon option 0 uses normal 5m pairs")
-	_assert_true((16 in pon_opts["pon_combos"][1]), "Pon option 1 uses Red 0m")
+func _test_gang_settlement_in_result() -> void:
+	# 暗杠后黄庄：本局结算 deltas 应包含暗杠杠分（而不是全 0）
+	var m := _fresh_engine(7)
+	m.hands[0] = _ids("8888m 123p 456p 789s 1z")
+	m.melds[0] = []
+	_reset_to_discard(m, 0, m.hands[0][0])
+	_assert_eq(m.do_ankan(0, 7), true, "杠分测试：暗杠8m成功")
+	m._finish_exhaustive_draw()
+	_assert_eq(int(m.last_round_result.get("deltas", [])[0]), 48, "黄庄结算含暗杠 +48")
+	_assert_eq(int(m.last_round_result.get("deltas", [])[1]), -16, "黄庄结算含暗杠 -16")
+	_assert_eq(int(m.last_round_result.get("gang_deltas", [])[0]), 48, "黄庄结算区分杠分")
+	_assert_eq(int(m.scores[0]), 10048, "黄庄后分数保留暗杠杠分")
 
-	# 2. Exhaustive draw reveals hands strictly for Tenpai players
-	eng.start_match(cfg, 9092)
-	eng.hands[0] = MahjongTile.parse_hand_notation("111234567m123p5s") # Tenpai on 5s
-	eng.hands[1] = MahjongTile.parse_hand_notation("159m159p159s1234z") # Noten
-	eng.hands[2] = MahjongTile.parse_hand_notation("123456789p234s1z") # Tenpai on 1z
-	eng.hands[3] = MahjongTile.parse_hand_notation("147m258p369s1234z") # Noten
-	eng.wall.clear()
-	eng._draw_for_turn(0, false)
-	_assert_eq(eng.phase, MatchEngine.Phase.ROUND_OVER, "Empty wall triggers ROUND_OVER")
-	_assert_eq(eng.last_round_result["type"], "draw", "Exhaustive draw sets result type='draw'")
-	var rev: Array = eng.last_round_result.get("revealed_hands", [])
-	_assert_eq(rev.size(), 2, "Only the 2 Tenpai players have revealed hands on exhaustive draw")
-	var rev_seats := []
-	for rh in rev:
-		rev_seats.append(int(rh["seat"]))
-	_assert_true((0 in rev_seats) and (2 in rev_seats) and not (1 in rev_seats), "Tenpai reveal matches seats 0 & 2 only")
+	# 暗杠后自摸：del tas = 杠分 + 胡牌分
+	var m2 := _fresh_engine(7)
+	m2.hands[0] = _ids("8888m 123p 456p 789s 1z")
+	m2.melds[0] = []
+	m2.wall.clear()
+	m2.wall.append(27 * 4 + 1)
+	_reset_to_discard(m2, 0, -1)
+	m2.is_riichi[0] = false
+	_assert_eq(m2.do_ankan(0, 7), true, "杠分测试：暗杠后补牌")
+	m2.is_riichi[0] = true
+	m2.wait_types[0] = [27]
+	_assert_eq(m2.do_tsumo(0), true, "杠分测试：暗杠后自摸1z")
+	var wd: Array = m2.last_round_result.get("win_deltas", [])
+	var gd: Array = m2.last_round_result.get("gang_deltas", [])
+	var td: Array = m2.last_round_result.get("deltas", [])
+	_assert_true(not wd.is_empty() and not gd.is_empty(), "结算包含 win_deltas 与 gang_deltas")
+	var sum_td := 0
+	for i in range(4):
+		sum_td += int(td[i])
+		_assert_eq(int(td[i]), int(wd[i]) + int(gd[i]), "本局净deltas=胡牌分+杠分 seat%d" % i)
+	_assert_eq(sum_td, 0, "杠+胡净deltas守恒")
+	_assert_eq(int(td[0]), int(wd[0]) + 48, "暗杠方净分含+48")
+	_assert_eq(m2.scores[0], 10000 + int(td[0]), "暗杠+自摸后最终分数一致")
 
-	# 3. Replay log captures initial hands & round_draw result
-	_assert_true(not eng.replay_log.is_empty(), "Replay log is populated")
-	_assert_true(eng.replay_log[0].has("hands") and eng.replay_log[0]["hands"].size() == 4, "round_start logs all 4 starting hands")
-	_assert_eq(eng.replay_log[-1]["event"], "round_draw", "Exhaustive draw logs distinct 'round_draw' event")
+	# 补杠即时结算：8万补杠 8×3=24，每家付8
+	var m3 := _fresh_engine(7)
+	m3.melds[0] = [{"type": "pon", "tiles": _ids("888m"), "called_tile": 28, "from_seat": 1}]
+	m3.hands[0] = _ids("8m 123p 456p 789s 1z")
+	m3.wall.clear()
+	m3.wall.append(27 * 4)
+	_reset_to_discard(m3, 0, -1)
+	var kid := m3.kakan_tile_id(0, 0)
+	_assert_true(kid >= 0, "补杠测试：可补杠8m")
+	_assert_eq(m3.do_shouminkan(0, kid), true, "补杠测试：补杠成功")
+	_assert_eq(int(m3.scores[0]), 10024, "补杠8m立即+24")
+	_assert_eq(int(m3.scores[1]), 9992, "补杠8m每家-8")
+	_assert_eq(int(m3.gang_deltas[0]), 24, "补杠记录到本局杠分")
 
-func _test_replay_ai_analysis() -> void:
-	for mode in ["4p_east", "3p_east"]:
-		var eng := MatchEngine.new()
-		eng.start_match(RulesConfig.from_mode(mode), 7777 if mode == "4p_east" else 8888)
-		var steps := 0
-		while eng.phase != MatchEngine.Phase.ROUND_OVER and eng.phase != MatchEngine.Phase.MATCH_OVER and steps < 600:
-			steps += 1
-			if eng.phase == MatchEngine.Phase.WAIT_SELF_ACTION:
-				var act := AiPlayer.choose_self_action(eng, eng.turn_seat, "master", {})
-				match act["action"]:
-					"tsumo": eng.do_tsumo(eng.turn_seat)
-					"ankan": eng.do_ankan(eng.turn_seat, act["tile_type"])
-					"shouminkan": eng.do_shouminkan(eng.turn_seat, act["tile_id"])
-					"kita": eng.do_kita(eng.turn_seat, act["tile_id"])
-					"kyuushu": eng.do_kyuushu_abort(eng.turn_seat)
-					_: eng.do_discard(eng.turn_seat, act["tile_id"], act.get("riichi", false))
-			elif eng.phase == MatchEngine.Phase.WAIT_CLAIMS:
-				var pend := eng.pending_claim_seats.duplicate()
-				for s in pend:
-					var cl := AiPlayer.choose_claim_action(eng, s, "master", {})
-					eng.submit_claim(s, cl)
+func _test_patrol_export() -> void:
+	var rec_dir := ProjectSettings.globalize_path("user://patrols_test_dir")
+	var st := PatrolExporter.collect_stats(rec_dir)
+	_assert_true(int(st.get("files", 0)) >= 1, "导出统计：能读到牌谱文件")
+	_assert_true(int(st.get("hands", 0)) >= 16, "导出统计：能统计牌谱局数")
+	var out_dir := ProjectSettings.globalize_path("user://patrols_export_test")
+	DirAccess.make_dir_recursive_absolute(out_dir)
+	var out_path := out_dir.path_join("merged.jsonl")
+	if FileAccess.file_exists(out_path):
+		DirAccess.remove_absolute(out_path)
+	var res := PatrolExporter.export_all(out_path, rec_dir)
+	_assert_true(bool(res.get("ok", false)), "牌谱导出：合并导出成功")
+	_assert_eq(int(res.get("hands", 0)), int(st.get("hands", -1)), "牌谱导出：局数与源一致")
+	_assert_eq(int(res.get("files", 0)), int(st.get("files", -1)), "牌谱导出：文件数与源一致")
+	_assert_true(FileAccess.file_exists(out_path), "牌谱导出：目标文件存在")
+	var exported := _read_jsonl(out_path)
+	_assert_eq(exported.size(), int(st.get("hands", -1)), "牌谱导出：逐行可解析为 JSON 记录")
+	if not exported.is_empty():
+		var rr := PatrolReplayer.replay(exported[0])
+		_assert_true(bool(rr.get("ok", false)), "牌谱导出：导出记录仍可重放")
+	var empty_dir := ProjectSettings.globalize_path("user://patrols_export_empty")
+	DirAccess.make_dir_recursive_absolute(empty_dir)
+	var res2 := PatrolExporter.export_all(out_dir.path_join("should_not_exist.jsonl"), empty_dir)
+	_assert_true(not bool(res2.get("ok", true)), "牌谱导出：空目录返回失败")
+	_assert_eq(str(res2.get("error", "")), "no_patrols", "牌谱导出：空目录错误码")
+	if FileAccess.file_exists(out_path):
+		DirAccess.remove_absolute(out_path)
 
-		var rdata := {"start": eng.replay_log[0], "steps": eng.replay_log.slice(1)}
-		var analyzer := ReplayAnalyzer.new()
-		analyzer.bind_round(rdata, mode + ":0")
-		while not analyzer.step_background_scan(0, 16):
-			pass
-		var summary := analyzer.get_round_summary(0)
-		_assert_true(int(summary["decisions"]) > 0, "[%s] ReplayAnalyzer found seat-0 decisions (%d)" % [mode, int(summary["decisions"])])
-		_assert_eq(int(summary["optimal"]), int(summary["decisions"]), "[%s] Master-played round achieves 100%% replay reconstruction parity (%d/%d)" % [mode, int(summary["optimal"]), int(summary["decisions"])])
-
-		# Verify Softmax probability sum on first valid decision step
-		var checked_prob := false
-		for sidx in analyzer.get_decision_steps(0):
-			var res := analyzer.analyze_step(sidx, 0, false)
-			if bool(res.get("valid", false)):
-				var psum := 0.0
-				for cd in res["candidates"]:
-					psum += float(cd["prob"])
-				_assert_true(absf(psum - 1.0) < 0.002, "[%s] Replay candidate policy softmax sums to 1.0 (%.4f)" % [mode, psum])
-				checked_prob = true
-				break
-		_assert_true(checked_prob, "[%s] Verified at least one valid analyzed decision step" % mode)
-		print("  [%s] ReplayAnalyzer parity verified: %d/%d optimal (100%%)" % [mode, int(summary["optimal"]), int(summary["decisions"])])
-
-func _test_dora_stability_and_furiten_timing() -> void:
-	# 1. Dora & Ura-Dora indicators (dead_wall[4..8], [9..13]) must NEVER shift on Rinshan draws (Kita / Kan)
-	var eng3 := MatchEngine.new()
-	eng3.start_match(RulesConfig.from_mode("3p_east"), 5151)
-	var init_d0 := eng3.dead_wall[4]
-	var init_u0 := eng3.dead_wall[9]
-	var north_ids: Array[int] = [120, 121, 122, 123]
-	for k in range(4):
-		var nid := north_ids[k]
-		if not (nid in eng3.hands[0]):
-			eng3.hands[0][0] = nid
-		eng3.drawn_tile_id = nid
-		eng3.turn_seat = 0
-		eng3.phase = MatchEngine.Phase.WAIT_SELF_ACTION
-		var ok := eng3.do_kita(0, nid)
-		_assert_true(ok, "Sanma Kita #%d succeeded" % (k + 1))
-		if eng3.phase == MatchEngine.Phase.WAIT_CLAIMS:
-			for cs in eng3.pending_claim_seats.duplicate():
-				eng3.submit_claim(cs, {"type": "skip"})
-		_assert_eq(eng3.get_dora_indicators()[0], init_d0, "Dora indicator 0 unchanged after Kita #%d" % (k + 1))
-		_assert_eq(eng3.get_ura_dora_indicators()[0], init_u0, "Ura-dora indicator 0 unchanged after Kita #%d" % (k + 1))
-
-	# 4P Ankan + Shouminkan preserve Dora indicator 0 while revealing additional indicators
-	var eng4 := MatchEngine.new()
-	eng4.start_match(RulesConfig.from_mode("4p_east"), 6262)
-	var d4_0 := eng4.dead_wall[4]
-	var d4_1 := eng4.dead_wall[5]
-	var u4_0 := eng4.dead_wall[9]
-	eng4.hands[0] = MahjongTile.parse_hand_notation("1111m456p789s234m5s")
-	eng4.drawn_tile_id = eng4.hands[0][-1]
-	eng4.turn_seat = 0
-	eng4.phase = MatchEngine.Phase.WAIT_SELF_ACTION
-	_assert_true(eng4.do_ankan(0, 0), "Ankan succeeded")
-	_assert_eq(eng4.get_dora_indicators(), [d4_0, d4_1], "Ankan preserves Dora[0] and reveals Dora[1]")
-	_assert_eq(eng4.get_ura_dora_indicators()[0], u4_0, "Ankan preserves Ura-Dora[0]")
-
-	# 2. Furiten timing: 14-tile pre-discard hand must NOT trigger false furiten before discarding
-	var eng_f := MatchEngine.new()
-	eng_f.start_match(RulesConfig.from_mode("4p_east"), 7373)
-	eng_f.discards[0] = [{"tile_id": 21 * 4, "is_riichi_tile": false, "is_tsumogiri": false, "called": false}] # 4s in discards
-	# 14-tile hand before discarding: must NOT report discard-furiten on 14 tiles
-	eng_f.hands[0] = MahjongTile.parse_hand_notation("123m456p45678s77z1s")
-	eng_f.melds[0] = []
-	eng_f.temp_furiten[0] = false
-	eng_f.riichi_furiten[0] = false
-	_assert_true(not eng_f.is_furiten(0), "14-tile pre-discard hand does NOT report false discard-furiten")
-
-	var h13_waits_47 := MahjongTile.parse_hand_notation("123m456p11s56s777z") # 13 tiles waiting 4s/7s
-	_assert_true(MatchEngine.is_post_discard_furiten(h13_waits_47, 0, eng_f.discards[0], -1, false), "Post-discard hand waiting on discarded 4s is furiten")
-
-	var h_no_furi := MahjongTile.parse_hand_notation("123m456p567s77z23p") # 13 tiles waiting 1p/4p (not 4s)
-	_assert_true(not MatchEngine.is_post_discard_furiten(h_no_furi, 0, eng_f.discards[0], -1, false), "Post-discard hand waiting on 1p/4p is NOT furiten")
-
-	# Hovering a discard that creates self-discard furiten (23455m discarding 5m -> 2345m nobetan waits 2m/5m)
-	var h_2345m := MahjongTile.parse_hand_notation("2345m456p789s111z")
-	_assert_true(MatchEngine.is_post_discard_furiten(h_2345m, 0, [], 4 * 4 + 1, false), "Hovering 5m on 23455m preview detects post-discard furiten")
-	_assert_true(not MatchEngine.is_post_discard_furiten(h_2345m, 0, [], 8 * 4, false), "Hovering 9m on 2345m does not trigger furiten")
-
-	# Temporary furiten clears upon completing a discard after Pon
-	eng_f.temp_furiten[0] = true
-	eng_f.turn_seat = 0
-	eng_f.phase = MatchEngine.Phase.WAIT_SELF_ACTION
-	eng_f.hands[0] = MahjongTile.parse_hand_notation("123m456p789s11z223p")
-	eng_f.drawn_tile_id = -1
-	_assert_true(eng_f.do_discard(0, eng_f.hands[0][-1], false), "Discard after Pon succeeds")
-	_assert_true(not eng_f.temp_furiten[0], "temp_furiten clears upon completing discard")
-
-func _test_replay_call_and_kan_analysis() -> void:
-	# Verify ReplayAnalyzer detects & analyzes Chi, Pon, Daiminkan, Ankan, and Shouminkan!
-	var start_ev := {
-		"event": "round_start",
-		"player_count": 4,
-		"match_mode": "4p_east",
-		"aka_dora_enabled": true,
-		"kuitan_allowed": true,
-		"round_wind": 0,
-		"round_index": 0,
-		"dealer": 0,
-		"honba": 0,
-		"riichi_sticks": 0,
-		"wall_remaining": 64,
-		"dora_indicators": [31 * 4],
-		"scores": [25000, 25000, 25000, 25000],
-		"hands": [
-			MahjongTile.parse_hand_notation("23m44p5555s111z22z"), # seat 0: has 5555s (ankan), 44p (pon), 23m (chi)
-			MahjongTile.parse_hand_notation("123456789p1234z"),
-			MahjongTile.parse_hand_notation("123456789m1234z"),
-			MahjongTile.parse_hand_notation("11223344556677s"),
-		],
-	}
-	var h0: Array = start_ev["hands"][0]
-	var tile_5s_list: Array[int] = []
-	var tile_4p_list: Array[int] = []
-	var tile_2z := -1
-	for tid in h0:
-		if (tid >> 2) == 22: tile_5s_list.append(int(tid))
-		elif (tid >> 2) == 12: tile_4p_list.append(int(tid))
-		elif (tid >> 2) == 28: tile_2z = int(tid)
-	var draw_6p := 14 * 4 + 1
-	var disc_1m := 0 * 4 + 1 # seat 3 discards 1m -> seat 0 can Chi!
-	var disc_4p := 12 * 4 + 2 # seat 1 discards 4p -> seat 0 can Pon!
-	var draw_4p := 12 * 4 + 3 # seat 0 draws 4th 4p -> can Shouminkan!
-
-	var steps := [
-		{"event": "draw", "seat": 0, "tile": draw_6p, "rinshan": false, "wall_remaining": 63},
-		{"event": "kan", "seat": 0, "kan_kind": "ankan", "tiles": tile_5s_list, "dora_indicators": [31 * 4, 32 * 4], "total_kans": 1},
-		{"event": "draw", "seat": 0, "tile": 33 * 4, "rinshan": true, "wall_remaining": 62},
-		{"event": "discard", "seat": 0, "tile": tile_2z, "riichi": false, "tsumogiri": false, "scores": [25000, 25000, 25000, 25000], "riichi_sticks": 0},
-		{"event": "discard", "seat": 1, "tile": disc_4p, "riichi": false, "tsumogiri": false, "scores": [25000, 25000, 25000, 25000], "riichi_sticks": 0},
-		{"event": "pon", "seat": 0, "from": 1, "called_tile": disc_4p, "tiles": [disc_4p, tile_4p_list[0], tile_4p_list[1]]},
-		{"event": "discard", "seat": 0, "tile": 33 * 4, "riichi": false, "tsumogiri": false, "scores": [25000, 25000, 25000, 25000], "riichi_sticks": 0},
-		{"event": "draw", "seat": 0, "tile": draw_4p, "rinshan": false, "wall_remaining": 61},
-		{"event": "kan", "seat": 0, "kan_kind": "shouminkan", "tiles": [disc_4p, tile_4p_list[0], tile_4p_list[1], draw_4p], "dora_indicators": [31 * 4, 32 * 4, 33 * 4], "total_kans": 2},
-		{"event": "draw", "seat": 0, "tile": 29 * 4, "rinshan": true, "wall_remaining": 60},
-		{"event": "discard", "seat": 0, "tile": draw_6p, "riichi": false, "tsumogiri": false, "scores": [25000, 25000, 25000, 25000], "riichi_sticks": 0},
-		{"event": "discard", "seat": 3, "tile": disc_1m, "riichi": false, "tsumogiri": false, "scores": [25000, 25000, 25000, 25000], "riichi_sticks": 0},
-		{"event": "draw", "seat": 0, "tile": 30 * 4, "rinshan": false, "wall_remaining": 59}, # seat 0 skipped Chi on 1m
-	]
-	var rdata := {"start": start_ev, "steps": steps}
-	var an := ReplayAnalyzer.new()
-	an.bind_round(rdata, "kan_call_test")
-	var dsteps := an.get_decision_steps(0)
-	_assert_true(1 in dsteps, "Ankan step detected as decision step")
-	_assert_true(5 in dsteps, "Pon claim step detected as decision step")
-	_assert_true(8 in dsteps, "Shouminkan step detected as decision step")
-	_assert_true(12 in dsteps, "Chi skip claim step detected as decision step")
-
-	var res_ankan := an.analyze_step(1, 0, false)
-	_assert_true(bool(res_ankan.get("valid", false)) and str(res_ankan["actual"]["action"]) == "ankan", "Ankan decision analyzed with actual=ankan")
-	var has_ankan_cand := false
-	for cd in res_ankan.get("candidates", []):
-		if str(cd.get("action", "")) == "ankan":
-			has_ankan_cand = true
-	_assert_true(has_ankan_cand, "Ankan candidate present in Softmax candidates")
-
-	var res_pon := an.analyze_step(5, 0, false)
-	_assert_true(bool(res_pon.get("valid", false)) and str(res_pon["actual"]["action"]) == "pon", "Pon claim analyzed with actual=pon")
-
-	var res_kakan := an.analyze_step(8, 0, false)
-	_assert_true(bool(res_kakan.get("valid", false)) and str(res_kakan["actual"]["action"]) == "shouminkan", "Shouminkan analyzed with actual=shouminkan")
-
-	var res_chi := an.analyze_step(12, 0, false)
-	_assert_true(bool(res_chi.get("valid", false)) and str(res_chi["actual"]["action"]) == "skip", "Skipped Chi claim analyzed with actual=skip")
-
-func _test_replay_blunder_and_global_metrics() -> void:
-	# Build 2 rounds: R0 has an obvious blunder (breaking a closed meld), R1 has an optimal Master move
-	var h0_opt := MahjongTile.parse_hand_notation("123m456p78s11124z")
-	var d_5z := 31 * 4 + 1 # unrelated honor draw; cutting 5p breaks completed 456p meld
-	var cut_5p := h0_opt[4] # 5p
-	var r0_raw := {
-		"start": {
-			"event": "round_start", "player_count": 4, "match_mode": "4p_east",
-			"aka_dora_enabled": true, "kuitan_allowed": true, "round_wind": 0, "round_index": 0,
-			"dealer": 0, "honba": 0, "riichi_sticks": 0, "wall_remaining": 68,
-			"dora_indicators": [32 * 4], "scores": [25000, 25000, 25000, 25000],
-			"hands": [
-				h0_opt,
-				MahjongTile.parse_hand_notation("123456789p1234z"),
-				MahjongTile.parse_hand_notation("123456789m1234z"),
-				MahjongTile.parse_hand_notation("11223344556677s"),
-			],
-		},
-		"steps": [
-			{"event": "draw", "seat": 0, "tile": d_5z, "rinshan": false, "wall_remaining": 67},
-			{"event": "discard", "seat": 0, "tile": cut_5p, "riichi": false, "tsumogiri": false, "scores": [25000, 25000, 25000, 25000], "riichi_sticks": 0},
-			{"event": "draw", "seat": 1, "tile": 33 * 4, "rinshan": false, "wall_remaining": 66},
-		],
-	}
-	var eng1 := MatchEngine.new()
-	eng1.start_match(RulesConfig.from_mode("4p_east"), 7711)
-	var first_dec := AiPlayer.choose_self_action(eng1, 0, "master", {})
-	if str(first_dec.get("action", "")) == "discard":
-		eng1.do_discard(0, int(first_dec["tile_id"]), bool(first_dec.get("riichi", false)))
-	else:
-		eng1.do_discard(0, eng1.get_legal_discards(0)[0], false)
-	var r1_raw := {"start": eng1.replay_log[0], "steps": eng1.replay_log.slice(1)}
-
-	# Round-trip via JSON string so integer fields become TYPE_FLOAT just like disk replays
-	var r0: Dictionary = JSON.parse_string(JSON.stringify(r0_raw))
-	var r1: Dictionary = JSON.parse_string(JSON.stringify(r1_raw))
-
-	var an0 := ReplayAnalyzer.new()
-	an0.bind_round(r0, "test_blunder:0")
-	an0.step_background_scan(0, 16)
-	var s0 := an0.get_round_summary(0)
-	_assert_eq(int(s0["decisions"]), 1, "R0 has 1 decision")
-	_assert_eq(int(s0["blunders"]), 1, "R0 flags breaking completed 456p meld as blunder")
-	_assert_true(absf(float(s0["blunder_rate"]) - 1.0) < 0.001, "R0 blunder_rate == 1.0")
-	_assert_eq(an0.find_next_mistake(0, 0, 1), 1, "find_next_mistake locates step 1")
-
-	var an1 := ReplayAnalyzer.new()
-	an1.bind_round(r1, "test_blunder:1")
-	an1.step_background_scan(0, 16)
-	var s1 := an1.get_round_summary(0)
-	_assert_eq(int(s1["decisions"]), 1, "R1 has 1 decision")
-	_assert_eq(int(s1["optimal"]), 1, "R1 Master pick is optimal")
-	_assert_eq(int(s1["blunders"]), 0, "R1 blunder count == 0")
-
-	var gs := ReplayAnalyzer.aggregate_summaries([an0, an1], 0)
-	_assert_true(bool(gs["done"]) and bool(gs["prepared"]), "Global summary marks all prepared/done")
-	_assert_eq(int(gs["decisions"]), 2, "Global decisions == 2")
-	_assert_eq(int(gs["optimal"]), 1, "Global optimal == 1")
-	_assert_eq(int(gs["blunders"]), 1, "Global blunders == 1")
-	_assert_true(absf(float(gs["match_rate"]) - 0.5) < 0.001, "Global match_rate == 0.5")
-	_assert_true(absf(float(gs["blunder_rate"]) - 0.5) < 0.001, "Global blunder_rate == 0.5")

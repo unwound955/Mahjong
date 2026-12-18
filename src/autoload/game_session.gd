@@ -37,12 +37,12 @@ func sync_from_settings_for_solo() -> void:
 
 func build_rules_config() -> RulesConfig:
 	var cfg := RulesConfig.from_mode(match_mode)
-	cfg.aka_dora_enabled = aka_dora_enabled
-	cfg.kuitan_allowed = kuitan_allowed
+	cfg.aka_dora_enabled = false
+	cfg.kuitan_allowed = false
 	return cfg
 
 func get_player_count() -> int:
-	return 3 if match_mode.begins_with("3p_") else 4
+	return 4
 
 func build_seat_characters() -> Array[CharacterProfile]:
 	var count := get_player_count()

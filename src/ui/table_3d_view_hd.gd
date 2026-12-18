@@ -36,6 +36,9 @@ var _mat_jade_side: StandardMaterial3D
 var _mat_jade_back: StandardMaterial3D
 var _mat_shadow: ShaderMaterial
 var _mat_hl_collar: StandardMaterial3D
+var _mat_last_collar: StandardMaterial3D
+var _mat_last_marker: StandardMaterial3D
+var _last_marker_mesh: CylinderMesh
 var _shadow_unit_quad: QuadMesh
 var _face_mat_cache: Dictionary = {}       # code -> StandardMaterial3D (normal)
 var _face_last_mat_cache: Dictionary = {}  # code -> StandardMaterial3D (last discard)
@@ -58,9 +61,9 @@ func _ready() -> void:
 	_viewport = SubViewport.new()
 	_viewport.size = _compute_native_vp_size()
 	_viewport.render_target_update_mode = SubViewport.UPDATE_ALWAYS
-	_viewport.msaa_3d = Viewport.MSAA_4X
-	_viewport.anisotropic_filtering_level = Viewport.ANISOTROPY_16X
-	_viewport.use_debanding = true
+	_viewport.msaa_3d = MobileProfile.msaa_3d(Viewport.MSAA_4X)
+	_viewport.anisotropic_filtering_level = MobileProfile.anisotropy(Viewport.ANISOTROPY_16X)
+	_viewport.use_debanding = MobileProfile.use_debanding()
 	_viewport.own_world_3d = true
 	add_child(_viewport)
 	texture = _viewport.get_texture()
@@ -72,6 +75,12 @@ func _ready() -> void:
 	_init_shared_materials()
 	_tile_mesh = _build_tile_block_mesh(TILE_W, TILE_H, TILE_D)
 	_hl_collar_mesh = _build_highlight_collar_mesh(TILE_W + 0.06, TILE_D + 0.06, 0.042)
+	_last_marker_mesh = CylinderMesh.new()
+	_last_marker_mesh.top_radius = 0.15
+	_last_marker_mesh.bottom_radius = 0.0
+	_last_marker_mesh.height = 0.24
+	_last_marker_mesh.radial_segments = 4
+	_last_marker_mesh.rings = 1
 
 	_build_environment_and_camera()
 	_build_table_geometry()
@@ -106,12 +115,8 @@ func _apply_tile_back_color(color_id: String = "") -> void:
 
 func _compute_native_vp_size() -> Vector2i:
 	var win_sz := get_tree().root.size if get_tree() != null and get_tree().root != null else Vector2i(1920, 1080)
-	if win_sz.x < 960 or win_sz.y < 540:
-		return Vector2i(1920, 1080)
-	# Match exact 16:9 aspect inside the native window pixel resolution (1:1 crispness, zero upscaling blur!)
-	var target_w := mini(win_sz.x, int(roundf(float(win_sz.y) * 16.0 / 9.0)))
-	var target_h := mini(win_sz.y, int(roundf(float(win_sz.x) * 9.0 / 16.0)))
-	return Vector2i(maxi(1920, target_w), maxi(1080, target_h))
+	# 桌面端按窗口原生分辨率渲染；移动端自动降档到 1280x720 ~ 1600x900，避免高分辨率屏 MSAA 过度耗电
+	return MobileProfile.hd_3d_size(win_sz)
 
 func _on_root_size_changed() -> void:
 	if _viewport != null:
@@ -228,6 +233,20 @@ void fragment() {
 	_mat_hl_collar.emission = Color("#ffffff")
 	_mat_hl_collar.emission_energy_multiplier = 1.15
 
+	_mat_last_collar = StandardMaterial3D.new()
+	_mat_last_collar.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	_mat_last_collar.albedo_color = Color("#ffd23f")
+	_mat_last_collar.emission_enabled = true
+	_mat_last_collar.emission = Color("#ffb300")
+	_mat_last_collar.emission_energy_multiplier = 2.6
+
+	_mat_last_marker = StandardMaterial3D.new()
+	_mat_last_marker.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	_mat_last_marker.albedo_color = Color("#ffe066")
+	_mat_last_marker.emission_enabled = true
+	_mat_last_marker.emission = Color("#ff9d00")
+	_mat_last_marker.emission_energy_multiplier = 3.0
+
 func _get_face_mat(code: String, is_last: bool = false) -> StandardMaterial3D:
 	var cache: Dictionary = _face_last_mat_cache if is_last else _face_mat_cache
 	if cache.has(code):
@@ -240,10 +259,10 @@ func _get_face_mat(code: String, is_last: bool = false) -> StandardMaterial3D:
 	mat.roughness = 0.72
 	mat.albedo_color = Color(0.89, 0.88, 0.86)
 	if is_last:
-		mat.albedo_color = Color(0.96, 0.93, 0.82)
+		mat.albedo_color = Color(1.0, 0.95, 0.80)
 		mat.emission_enabled = true
-		mat.emission = Color(0.24, 0.19, 0.05)
-		mat.emission_energy_multiplier = 0.45
+		mat.emission = Color(0.50, 0.36, 0.08)
+		mat.emission_energy_multiplier = 0.72
 	cache[code] = mat
 	return mat
 
@@ -972,6 +991,28 @@ func _spawn_soft_shadow_rect(
 	smi.scale = Vector3(core_w + BLUR_W * 2.0, core_d + BLUR_W * 2.0, 1.0)
 	parent.add_child(smi)
 
+func _spawn_last_discard_fx(pos: Vector3, rot_y: float, tile_y: float) -> void:
+	var collar := MeshInstance3D.new()
+	collar.mesh = _hl_collar_mesh
+	collar.material_override = _mat_last_collar
+	collar.scale = Vector3(1.34, 1.0, 1.34)
+	collar.position = Vector3(pos.x, tile_y + TILE_H * 0.5 + 0.014, pos.z)
+	collar.rotation_degrees = Vector3(0.0, rot_y, 0.0)
+	_river_root.add_child(collar)
+	var ctw := collar.create_tween().set_loops()
+	ctw.tween_property(collar, "scale", Vector3(1.46, 1.0, 1.46), 0.55).set_trans(Tween.TRANS_SINE).set_ease(Tween.EASE_IN_OUT)
+	ctw.tween_property(collar, "scale", Vector3(1.34, 1.0, 1.34), 0.55).set_trans(Tween.TRANS_SINE).set_ease(Tween.EASE_IN_OUT)
+
+	var marker := MeshInstance3D.new()
+	marker.mesh = _last_marker_mesh
+	marker.material_override = _mat_last_marker
+	var base_my := tile_y + TILE_H * 0.5 + 0.52
+	marker.position = Vector3(pos.x, base_my, pos.z)
+	_river_root.add_child(marker)
+	var mtw := marker.create_tween().set_loops()
+	mtw.tween_property(marker, "position:y", base_my + 0.14, 0.5).set_trans(Tween.TRANS_SINE).set_ease(Tween.EASE_IN_OUT)
+	mtw.tween_property(marker, "position:y", base_my, 0.5).set_trans(Tween.TRANS_SINE).set_ease(Tween.EASE_IN_OUT)
+
 func sync_from_state(state: Dictionary) -> void:
 	if _compass_vp == null:
 		return
@@ -1186,6 +1227,9 @@ func _rebuild_rivers(discards_by_vs: Array, last_vs: int, last_tid: int, aka: bo
 					rot_y = 180.0 if is_r else -90.0
 
 			var mi := _spawn_tile_3d(_river_root, code, pos, Vector3(0.0, rot_y, 0.0), is_last, is_r)
+			var last_lift := 0.045 if is_last else 0.0
+			if is_last:
+				mi.position.y = base_y + last_lift
 			if not is_r:
 				if not row_runs.has(row):
 					row_runs[row] = [[]]
@@ -1196,14 +1240,16 @@ func _rebuild_rivers(discards_by_vs: Array, last_vs: int, last_tid: int, aka: bo
 					row_runs[row].append([])
 
 			if is_last and animate_new_discard:
-				mi.position.y = base_y + 0.22
+				mi.position.y = base_y + 0.24
 				var dtw := create_tween()
-				dtw.tween_property(mi, "position:y", base_y, 0.11).set_trans(Tween.TRANS_CUBIC).set_ease(Tween.EASE_OUT)
+				dtw.tween_property(mi, "position:y", base_y + last_lift, 0.11).set_trans(Tween.TRANS_CUBIC).set_ease(Tween.EASE_OUT)
+			if is_last:
+				_spawn_last_discard_fx(pos, rot_y, base_y + last_lift)
 			_highlightable_tiles.append({
 				"mesh": mi,
 				"tile_type": tid >> 2,
 				"code": code,
-				"base_y": base_y,
+				"base_y": base_y + last_lift,
 				"rot_y": rot_y,
 				"scale": Vector3.ONE,
 				"is_last": is_last,

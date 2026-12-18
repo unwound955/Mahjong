@@ -151,7 +151,7 @@ func _run_qa_flow() -> void:
 		title_scene._settings_modal.open_modal()
 		await _wait_frames(4)
 	_assert_true(title_scene._settings_modal.visible, "Settings modal opened")
-	_assert_true(title_scene._settings_modal._tab_buttons.size() == 4, "Settings modal split into 4 functional tabs")
+	_assert_true(title_scene._settings_modal._tab_buttons.size() == 5, "Settings modal split into 5 functional tabs")
 	_assert_true(title_scene._settings_modal._mode_buttons.size() == 4, "Settings modal exposes 4P East/South & 3P East/South")
 	_assert_true(Settings.table_style == "pixel", "Default 3D table style is Pixel Art")
 	_assert_true(Settings.TABLE_STYLES == ["pixel", "hd"], "Table style button order is Pixel (left) -> HD (right)")

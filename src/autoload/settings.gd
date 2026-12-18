@@ -37,10 +37,10 @@ var _contrast_rect: ColorRect = null
 var _contrast_mat: ShaderMaterial = null
 
 # Solo match rule defaults (configurable inside Settings modal)
-var match_mode: String = "4p_east"     # "4p_east", "4p_south", "3p_east", "3p_south"
+var match_mode: String = "4p_east"     # 山西扣点：4p_single（一局）/ 4p_east（四局）/ 4p_south（八局）
 var ai_difficulty: String = "normal"   # "easy", "normal", "hard", "master"
-var aka_dora_enabled: bool = true
-var kuitan_allowed: bool = true
+var aka_dora_enabled: bool = false
+var kuitan_allowed: bool = false
 var player_character_id: String = "roxy"
 var player_character_skins: Dictionary = {}
 var player_nickname: String = ""
@@ -81,8 +81,8 @@ func load_settings() -> void:
 
 	match_mode = normalize_match_mode(str(cfg.get_value("rules", "match_mode", "4p_east")))
 	ai_difficulty = str(cfg.get_value("rules", "ai_difficulty", "normal"))
-	aka_dora_enabled = bool(cfg.get_value("rules", "aka_dora_enabled", true))
-	kuitan_allowed = bool(cfg.get_value("rules", "kuitan_allowed", true))
+	aka_dora_enabled = false
+	kuitan_allowed = false
 	player_character_id = str(cfg.get_value("profile", "character_id", "roxy"))
 	var raw_skins = cfg.get_value("profile", "character_skins", {})
 	player_character_skins = raw_skins.duplicate() if typeof(raw_skins) == TYPE_DICTIONARY else {}
@@ -130,12 +130,9 @@ func notify_settings_changed() -> void:
 
 static func normalize_match_mode(raw: String) -> String:
 	match raw:
-		"tonpuu", "4p_east": return "4p_east"
-		"hanchan", "4p_south": return "4p_south"
-		"3p_east": return "3p_east"
-		"3p_south": return "3p_south"
-		"single", "4p_single": return "4p_single"
-		"3p_single": return "3p_single"
+		"tonpuu", "4p_east", "3p_east": return "4p_east"
+		"hanchan", "4p_south", "3p_south": return "4p_south"
+		"single", "4p_single", "3p_single": return "4p_single"
 		_: return "4p_east"
 
 func apply_display() -> void:
@@ -145,6 +142,11 @@ func apply_display() -> void:
 	root_win.content_scale_mode = Window.CONTENT_SCALE_MODE_CANVAS_ITEMS
 	root_win.content_scale_aspect = Window.CONTENT_SCALE_ASPECT_KEEP
 	root_win.content_scale_stretch = Window.CONTENT_SCALE_STRETCH_FRACTIONAL
+
+	# 移动端：固定 16:9 舞台居中留边，全屏常亮，不调用桌面窗口最大化 API
+	if MobileProfile.is_mobile():
+		DisplayServer.screen_set_keep_on(true)
+		return
 
 	if fullscreen:
 		DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_EXCLUSIVE_FULLSCREEN)
@@ -243,6 +245,8 @@ func _apply_contrast_shader() -> void:
 		_contrast_mat.set_shader_parameter("contrast_level", color_contrast)
 
 func set_fullscreen(enabled: bool) -> void:
+	if MobileProfile.is_mobile():
+		return
 	if fullscreen == enabled:
 		return
 	if enabled:
