@@ -103,11 +103,12 @@ godot --headless --path . --export-release "Android" "dist/山西扣点麻将.ap
 - **手机上导出不用连电脑**：设置 → 牌谱 → 「导出到…」会拉起系统文件选择器（Android 走 SAF），自己挑「下载」或网盘目录保存；桌面端则是「导出全部牌谱」+「另存为…」，也可「打开文件夹」直接定位。系统对话框不可用的环境（如鸿蒙宿主）自动回退到应用私有目录 `user://exports`，并在页面显示完整路径。
 - 格式为一行一局，可直接用于行为克隆、策略评估或作为自对弈的初始数据。
 - 重放校验：`godot --headless --path . --script tools/replay_patrols.gd -- user://patrols`。
-- 训练脚本见 `train/train_policy.py`，流程说明见 [`docs/train.md`](docs/train.md)。
+- 训练脚本见 `train/train_policy.py`，山西扣点这套网络的实际训练过程、指标与结论见 [`docs/train_koudian.md`](docs/train_koudian.md)（上游日式立直版方案见 [`docs/train.md`](docs/train.md)）。
+- 自对弈采样：`godot --headless --path . --script tools/collect_training.gd -- --hands=2000 --out=res://train/data/part1.bin --start_seed=31000`；档位对局基准：`godot --headless --path . --script tools/bench_ai.gd -- --hands=300 --a=master --b=hard`。
 
 ## 已知限制
 
-- 「大师」档的神经网络出牌依赖权重文件 `assets/ai/mahjong_nn_koudian.bin`，仓库未附带该文件；缺失时大师档自动回落到「困难」的规则策略（胡/杠/报听判断不受影响）。
+- 「大师」档使用 `assets/ai/mahjong_nn_koudian.bin`（已随仓库附带，143 KB）做**硬档评分表 + 网络仲裁**的出牌：网络只在与最优差 1 分以内的接近平手局面改判，实测与「困难」档统计打平（300 局 2.503 vs 2.497）。权重文件缺失时大师档自动回落到纯硬档。受教师强度所限，纯神经网络版本明显弱于硬档（见 `docs/train_koudian.md` §4），因此没有直接上线纯网络策略。
 - HarmonyOS Next 只完成构建验证，尚未在真机上运行验证；签名需自行用 DevEco Studio 完成。
 - 联机为局域网直连，没有公网服务器与账号体系。
 - 仓库不包含构建产物（`dist/`、`export/`）、Android 构建模板与鸿蒙 `libgodot.so`，需按上文自行准备。

@@ -49,11 +49,12 @@ static func choose_self_action(engine: MatchEngine, seat: int, difficulty: Strin
 	var d: Dictionary
 	if lvl == "hard":
 		d = _hard_turn(engine, seat)
-		# master 档：出牌策略交由山西扣点神经网络（胡/杠/报听仍由规则与启发式判断）
+		# master 档：硬档评分打底 + 神经网络仲裁（只在与最优很接近的候选里改判，
+	# 保证网络永远不会挑评分明显更差的牌；胡/杠/报听仍由规则与启发式判断）
 		if difficulty == "master" and not bool(d.get("tsumo", false)) \
 				and int(d.get("ankan", -1)) < 0 and int(d.get("kakan", -1)) < 0 \
 				and NnAiKoudian.is_loaded():
-			var nn_t := NnAiKoudian.choose_discard_type(engine, seat)
+			var nn_t := _nn_arbitrate_discard(engine, seat, d)
 			if nn_t >= 0 and nn_t < 34:
 				var nn_tid := -1
 				for h_tid in engine.hands[seat]:
@@ -79,6 +80,52 @@ static func choose_claim_action(engine: MatchEngine, seat: int, difficulty: Stri
 	if lvl == "hard":
 		return _hard_claim(engine, seat, opts)
 	return _easy_normal_claim(engine, seat, opts, lvl)
+
+## 硬档前二评分差小于该值时才咨询网络（差异大的局面硬档已经确定，省掉推理开销）
+const NN_CONSULT_GAP := 8.0
+## 网络首选与硬档最优的评分差不超过该值才采纳网络建议（保证不会挑明显更差的牌）
+const NN_ADOPT_TOL := 1.0
+
+## master 档出牌仲裁：硬档评分表打底，网络只在接近平手的候选之间改判。
+## 返回要采纳的牌型（0..33）；返回 -1 表示维持硬档选择。
+static func _nn_arbitrate_discard(engine: MatchEngine, seat: int, d: Dictionary) -> int:
+	var cands: Array = d.get("cands", [])
+	if cands.size() < 2:
+		return -1
+	var best := float(cands[0]["score"])
+	var second := float(cands[1]["score"])
+	if best - second > NN_CONSULT_GAP:
+		return -1
+	var hard_pick := int(cands[0]["t"])
+	var logits := NnAiKoudian.predict_logits(NnFeatures.encode(engine, seat), NnFeatures.discard_mask(engine, seat))
+	if logits.is_empty():
+		return -1
+	var nn_t := -1
+	var nn_v := -INF
+	for t in range(logits.size()):
+		if logits[t] > nn_v:
+			nn_v = logits[t]
+			nn_t = t
+	if nn_t < 0 or nn_t == hard_pick:
+		return -1
+	var nn_score := -INF
+	for c in cands:
+		if int(c["t"]) == nn_t:
+			nn_score = float(c["score"])
+			break
+	if nn_score == -INF:
+		return -1
+	if best - nn_score > NN_ADOPT_TOL:
+		return -1
+	return nn_t
+
+## 训练采样专用：暴露硬档对每一张可切牌的完整评分（用于软标签蒸馏）
+## 返回 {"cands": [{"t": 牌型, "score": 评分, "tileId": id, "declare": bool}, ...], "declare": bool}
+static func hard_discard_scores(engine: MatchEngine, seat: int) -> Dictionary:
+	if engine.is_riichi[seat] or engine.can_tsumo(seat):
+		return {"cands": [], "declare": false}
+	var d := _hard_turn(engine, seat)
+	return {"cands": d.get("cands", []), "declare": bool(d.get("declareTenpai", false))}
 
 static func _pack_turn(engine: MatchEngine, seat: int, d: Dictionary) -> Dictionary:
 	if bool(d.get("tsumo", false)):
@@ -652,7 +699,7 @@ static func _hard_turn(engine: MatchEngine, p: int) -> Dictionary:
 			var profit := float(ShanxiRules.tile_point(t) * 2 * 3)
 			var score := float(ev2["score"]) + profit + float(HARD_TUNE["rinshanUpside"])
 			if score > float(best["score"]):
-				return {"tsumo": false, "tileId": -1, "declareTenpai": false, "ankan": t, "kakan": -1}
+				return {"tsumo": false, "tileId": -1, "declareTenpai": false, "ankan": t, "kakan": -1, "cands": cands}
 		elif sa.begins_with("kakan:"):
 			var mi := int(sa.substr(6))
 			var mld: Dictionary = engine.melds[p][mi]
@@ -673,8 +720,8 @@ static func _hard_turn(engine: MatchEngine, p: int) -> Dictionary:
 					risk2 += _hazard_vs_opp(engine, q, t2, ctx) * float(HARD_TUNE["hazRonHus"]) * mult * float(HARD_TUNE["defenseScale"])
 			var score2 := float(ev3["score"]) + profit2 - risk2
 			if score2 > float(best["score"]):
-				return {"tsumo": false, "tileId": -1, "declareTenpai": false, "ankan": -1, "kakan": mi}
-	return {"tsumo": false, "tileId": int(best["tileId"]), "declareTenpai": bool(best["declare"]), "ankan": -1, "kakan": -1}
+				return {"tsumo": false, "tileId": -1, "declareTenpai": false, "ankan": -1, "kakan": mi, "cands": cands}
+	return {"tsumo": false, "tileId": int(best["tileId"]), "declareTenpai": bool(best["declare"]), "ankan": -1, "kakan": -1, "cands": cands}
 
 static func _hard_claim(engine: MatchEngine, p: int, opts: Dictionary) -> Dictionary:
 	if bool(opts.get("can_ron", false)):

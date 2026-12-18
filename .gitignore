@@ -32,6 +32,7 @@ export/
 
 # ---------- Python 训练环境 ----------
 /train/.venv/
+/train/data/*.bin
 __pycache__/
 *.pyc
 .ipynb_checkpoints/
@@ -55,3 +56,5 @@ tools/vendor/
 *.bak
 .DS_Store
 Thumbs.db
+# 采样日志
+/train/logs*/

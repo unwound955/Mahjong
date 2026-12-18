@@ -1,12 +1,16 @@
 extends SceneTree
 ## 山西扣点自对弈采样脚本（headless）
 ## 用法：
-##   godot --headless --path . --script tools/collect_training.gd -- --hands=200 --out=res://train/data/koudian_hard.bin
-## 每条样本二进制格式（小端）：
-##   153 * float32 特征 + 34 * uint8 合法出牌 mask + uint8 动作(牌型 0..33) + float32 价值目标
+##   godot --headless --path . --script tools/collect_training.gd -- --hands=200 --out=res://train/data/koudian_hard.bin --difficulty=hard --start_seed=1000
+## 每条样本二进制格式（小端，719 字节）：
+##   153 * float32 特征 + 34 * uint8 合法出牌 mask + uint8 动作(牌型 0..33) + float32 价值目标 + 34 * float16 教师评分差
+## 教师评分差 = 硬档对该牌型的评分减去本手最优评分（≤0，越大越好），非法/不在手里的牌型写 -30。
+## 这样训练目标是"回归硬档的整张评分表"，而不是只记硬档挑出的那一张——评分相近的平手局面
+## 不会再被当成互相矛盾的标签，网络学的是评价函数本身。
 ## 每手牌结束后用最终分数变动回填价值目标。
 
-const SAMPLE_BYTES := 153 * 4 + 34 + 1 + 4
+const SAMPLE_BYTES := 153 * 4 + 34 + 1 + 4 + 34 * 2
+const GAP_SENTINEL := -30.0
 
 func _initialize() -> void:
 	call_deferred("_run")
@@ -71,11 +75,13 @@ func _run_hand(seed_val: int, difficulty: String, f: FileAccess) -> Dictionary:
 				var tid := int(act.get("tile_id", -1))
 				var ttype := (tid >> 2) if tid >= 0 else -1
 				if tid >= 0 and ttype >= 0 and ttype < 34:
+					var mask_arr := NnFeatures.discard_mask(m, s)
 					samples.append({
 						"seat": s,
 						"features": NnFeatures.encode(m, s),
-						"mask": NnFeatures.discard_mask(m, s),
+						"mask": mask_arr,
 						"action": ttype,
+						"gap": _score_gaps(m, s, mask_arr),
 					})
 			match action:
 				"tsumo":
@@ -104,9 +110,41 @@ func _run_hand(seed_val: int, difficulty: String, f: FileAccess) -> Dictionary:
 		var val := clampf(float(d) / 4000.0, -2.0, 2.0)
 		var feats: PackedFloat32Array = smp["features"]
 		var mask: PackedByteArray = smp["mask"]
+		var gap: PackedByteArray = smp.get("gap", PackedByteArray())
 		for v in feats:
 			f.store_float(v)
 		f.store_buffer(mask)
 		f.store_8(int(smp["action"]))
 		f.store_float(val)
+		if gap.size() == 68:
+			f.store_buffer(gap)
+		else:
+			var pad := PackedByteArray()
+			pad.resize(68)
+			for t in range(34):
+				pad.encode_half(t * 2, GAP_SENTINEL)
+			f.store_buffer(pad)
 	return {"samples": samples.size(), "won": won_any}
+
+## 教师评分表：每张可切牌的评分与最优的差值（float16 编码，非法牌型填哨兵值）
+func _score_gaps(m: MatchEngine, seat: int, mask: PackedByteArray) -> PackedByteArray:
+	var buf := PackedByteArray()
+	buf.resize(68)
+	for t in range(34):
+		buf.encode_half(t * 2, GAP_SENTINEL)
+	var info := AiPlayer.hard_discard_scores(m, seat)
+	var cands: Array = info.get("cands", [])
+	if cands.is_empty():
+		return buf
+	var best := -INF
+	for c in cands:
+		best = maxf(best, float(c["score"]))
+	if best == -INF:
+		return buf
+	for c in cands:
+		var t := int(c["t"])
+		if t < 0 or t >= 34 or int(mask[t]) <= 0:
+			continue
+		var gap := clampf(float(c["score"]) - best, -60.0, 0.0)
+		buf.encode_half(t * 2, gap)
+	return buf

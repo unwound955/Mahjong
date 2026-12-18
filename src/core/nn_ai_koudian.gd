@@ -74,10 +74,25 @@ static func _read_f16(buf: PackedByteArray, off: Array, count: int) -> PackedFlo
 	return arr
 
 static func predict(features: PackedFloat32Array, mask: PackedByteArray) -> int:
+	var logits := predict_logits(features, mask)
+	if logits.is_empty():
+		return -1
+	var best_t := -1
+	var best_v := -INF
+	for t in range(logits.size()):
+		if mask.size() == _out_dim and int(mask[t]) <= 0:
+			continue
+		if logits[t] > best_v:
+			best_v = logits[t]
+			best_t = t
+	return best_t
+
+## 返回全部 34 个牌型的 logits（非法牌型已置 -INF），供硬档仲裁/调试使用
+static func predict_logits(features: PackedFloat32Array, mask: PackedByteArray) -> PackedFloat32Array:
 	if not is_loaded():
-		return -1
+		return PackedFloat32Array()
 	if features.size() != _in_dim:
-		return -1
+		return PackedFloat32Array()
 	var a1 := PackedFloat32Array()
 	a1.resize(_h1)
 	for i in range(_h1):
@@ -94,19 +109,18 @@ static func predict(features: PackedFloat32Array, mask: PackedByteArray) -> int:
 		for j in range(_h1):
 			s += _w2[base + j] * a1[j]
 		a2[i] = s if s > 0.0 else 0.0
-	var best_t := -1
-	var best_v := -INF
+	var out := PackedFloat32Array()
+	out.resize(_out_dim)
 	for t in range(_out_dim):
 		if mask.size() == _out_dim and int(mask[t]) <= 0:
+			out[t] = -INF
 			continue
 		var s: float = _bp[t]
 		var base: int = t * _h2
 		for j in range(_h2):
 			s += _wp[base + j] * a2[j]
-		if s > best_v:
-			best_v = s
-			best_t = t
-	return best_t
+		out[t] = s
+	return out
 
 static func choose_discard_type(engine: MatchEngine, seat: int) -> int:
 	if not is_loaded():

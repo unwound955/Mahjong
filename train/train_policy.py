@@ -11,8 +11,15 @@ import torch.nn.functional as F
 
 FEAT_DIM = 153
 OUT_DIM = 34
-DTYPE = np.dtype([("feat", "<f4", (FEAT_DIM,)), ("mask", "u1", (OUT_DIM,)), ("action", "u1"), ("value", "<f4")])
-assert DTYPE.itemsize == 651, DTYPE.itemsize
+GAP_SENTINEL = -30.0
+DTYPE = np.dtype([
+    ("feat", "<f4", (FEAT_DIM,)),
+    ("mask", "u1", (OUT_DIM,)),
+    ("action", "u1"),
+    ("value", "<f4"),
+    ("gap", "<f2", (OUT_DIM,)),
+])
+assert DTYPE.itemsize == 719, DTYPE.itemsize
 
 
 def load_data(path):
@@ -21,7 +28,8 @@ def load_data(path):
     mask = torch.from_numpy(raw["mask"].astype(np.float32))
     y = torch.from_numpy(raw["action"].astype(np.int64))
     v = torch.from_numpy(raw["value"].astype(np.float32))
-    return x, mask, y, v
+    gap = torch.from_numpy(raw["gap"].astype(np.float32))
+    return x, mask, y, v, gap
 
 
 class PolicyNet(nn.Module):
@@ -69,6 +77,8 @@ def main():
     ap.add_argument("--h1", type=int, default=128)
     ap.add_argument("--h2", type=int, default=128)
     ap.add_argument("--value-weight", type=float, default=0.1)
+    ap.add_argument("--gap-scale", type=float, default=4.0, help="评分差除以该系数作为回归目标，控制 logits 量级")
+    ap.add_argument("--gap-clip", type=float, default=12.0, help="评分差下限（低于此值一律视作同样差，避免远端噪声主导损失）")
     ap.add_argument("--device", default="dml:1")
     ap.add_argument("--out", default="../assets/ai/mahjong_nn_koudian.bin")
     ap.add_argument("--max-samples", type=int, default=0)
@@ -77,10 +87,10 @@ def main():
 
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
-    x, mask, y, v = load_data(args.data)
+    x, mask, y, v, gap = load_data(args.data)
     if args.max_samples and x.shape[0] > args.max_samples:
         idx = torch.randperm(x.shape[0])[: args.max_samples]
-        x, mask, y, v = x[idx], mask[idx], y[idx], v[idx]
+        x, mask, y, v, gap = x[idx], mask[idx], y[idx], v[idx], gap[idx]
     n = x.shape[0]
     print(f"loaded samples={n} from {args.data}")
 
@@ -110,14 +120,16 @@ def main():
         steps = 0
         for i in range(0, len(order), args.batch):
             b = order[i:i + args.batch]
-            xb, mb, yb, vb = to_dev(x[b]), to_dev(mask[b]), to_dev(y[b]), to_dev(v[b])
+            xb, mb, yb, vb, gb = to_dev(x[b]), to_dev(mask[b]), to_dev(y[b]), to_dev(v[b]), to_dev(gap[b])
             logits, val = model(xb)
-            # 屏蔽非合法出牌
-            masked = logits.masked_fill(mb <= 0.5, -1e9)
-            logp = F.log_softmax(masked, dim=1)
-            pol_loss = F.nll_loss(logp, yb)
+            # 只回归"手里有的牌型"的教师评分差，非法牌型用 mask 排除
+            legal = mb > 0.5
+            target = torch.clamp(gb, min=-args.gap_clip) / args.gap_scale
+            diff = torch.where(legal, logits - target, torch.zeros_like(logits))
+            reg = F.smooth_l1_loss(diff, torch.zeros_like(diff), reduction="none")
+            reg_loss = (reg * legal).sum() / legal.sum().clamp_min(1.0)
             val_loss = F.mse_loss(val, vb)
-            loss = pol_loss + args.value_weight * val_loss
+            loss = reg_loss + args.value_weight * val_loss
             opt.zero_grad()
             loss.backward()
             opt.step()
@@ -128,15 +140,26 @@ def main():
         with torch.no_grad():
             correct = 0
             tot = 0
+            top3 = 0
+            reg_err = 0.0
             for i in range(0, val_idx.numel(), 1024):
                 b = val_idx[i:i + 1024]
-                xb, mb, yb = to_dev(x[b]), to_dev(mask[b]), to_dev(y[b])
+                xb, mb, gb = to_dev(x[b]), to_dev(mask[b]), to_dev(gap[b])
                 logits, _ = model(xb)
-                logits = logits.masked_fill(mb <= 0.5, -1e9)
-                pred = logits.argmax(dim=1)
-                correct += int((pred.cpu() == yb.cpu()).sum())
+                leg = mb > 0.5
+                # 教师最优牌型 = 评分差最大者
+                tgt_best = torch.where(leg, gb, torch.full_like(gb, -1e4)).argmax(dim=1)
+                pred = torch.where(leg, logits, torch.full_like(logits, -1e9))
+                pred_best = pred.argmax(dim=1)
+                correct += int((pred_best.cpu() == tgt_best.cpu()).sum())
+                # top-3 命中：教师最优牌型是否落在网络前三
+                k = min(3, pred.shape[1])
+                idx3 = pred.topk(k, dim=1).indices
+                top3 += int((idx3 == tgt_best.unsqueeze(1)).any(dim=1).sum())
+                reg_err += float((torch.abs(pred - torch.clamp(gb, min=-args.gap_clip) / args.gap_scale) * leg).sum().cpu())
                 tot += b.numel()
-        print(f"epoch {ep}/{args.epochs} loss={tot_loss/max(1,steps):.4f} val_acc={correct/max(1,tot):.4f} elapsed={time.time()-t0:.1f}s", flush=True)
+            denom = max(1.0, float(torch.clamp(mask[val_idx], 0, 1).sum()))
+            print(f"epoch {ep}/{args.epochs} loss={tot_loss/max(1,steps):.4f} top1={correct/max(1,tot):.4f} top3={top3/max(1,tot):.4f} mae={reg_err/denom:.3f} elapsed={time.time()-t0:.1f}s", flush=True)
     export_bin(model, args.out)
 
 
