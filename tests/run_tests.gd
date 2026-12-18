@@ -809,6 +809,28 @@ func _test_patrol_export() -> void:
 	var res2 := PatrolExporter.export_all(out_dir.path_join("should_not_exist.jsonl"), empty_dir)
 	_assert_true(not bool(res2.get("ok", true)), "牌谱导出：空目录返回失败")
 	_assert_eq(str(res2.get("error", "")), "no_patrols", "牌谱导出：空目录错误码")
+
+	# 移动端“另存为”路径：write_to 直接写入用户选定的目标，且不破坏 URI 判定
+	var picked := out_dir.path_join("picked.jsonl")
+	if FileAccess.file_exists(picked):
+		DirAccess.remove_absolute(picked)
+	var res3 := PatrolExporter.write_to(picked, rec_dir)
+	_assert_true(bool(res3.get("ok", false)), "牌谱导出：write_to 指定目标成功")
+	_assert_eq(str(res3.get("path", "")), picked, "牌谱导出：write_to 返回目标路径")
+	_assert_true(not bool(res3.get("uri", true)), "牌谱导出：本机路径不被识别为 URI")
+	_assert_true(FileAccess.file_exists(picked), "牌谱导出：write_to 目标文件存在")
+	_assert_eq(_read_jsonl(picked).size(), int(st.get("hands", -1)), "牌谱导出：write_to 记录数一致")
+	_assert_eq(str(PatrolExporter.write_to("", rec_dir).get("error", "")), "no_target", "牌谱导出：空目标返回 no_target")
+	_assert_true(PatrolExporter.is_uri_path("content://com.android.providers.downloads/document/123"), "牌谱导出：content:// 识别为 URI")
+	_assert_true(PatrolExporter.is_uri_path("datashare:///com.ohos.file/doc#/a.jsonl"), "牌谱导出：鸿蒙 datashare 识别为 URI")
+	_assert_true(not PatrolExporter.is_uri_path(out_dir.path_join("plain.jsonl")), "牌谱导出：普通路径不算 URI")
+	var sb := PatrolExporter.export_to_sandbox(rec_dir)
+	_assert_true(bool(sb.get("ok", false)), "牌谱导出：沙盒兜底导出成功")
+	_assert_true(str(sb.get("path", "")).begins_with(ProjectSettings.globalize_path("user://")), "牌谱导出：兜底落在沙盒目录")
+	if FileAccess.file_exists(picked):
+		DirAccess.remove_absolute(picked)
+	if FileAccess.file_exists(str(sb.get("path", ""))):
+		DirAccess.remove_absolute(str(sb.get("path", "")))
 	if FileAccess.file_exists(out_path):
 		DirAccess.remove_absolute(out_path)
 

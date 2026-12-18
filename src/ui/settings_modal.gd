@@ -73,10 +73,12 @@ var _kuitan_btn: Button
 var _patrol_stats_lbl: Label
 var _patrol_hint_lbl: Label
 var _patrol_export_btn: Button
+var _patrol_saveas_btn: Button
 var _patrol_open_btn: Button
 var _patrol_copy_btn: Button
 var _patrol_path_lbl: Label
 var _patrol_last_export_path: String = ""
+var _patrol_last_export_name: String = ""
 
 # Footer
 var _exit_match_btn: Button
@@ -516,24 +518,34 @@ func _build_page_patrols(host: Control) -> void:
 	NeonStyle.apply_label(_patrol_hint_lbl, 12, Color("#9bb0cc"))
 	vb.add_child(_patrol_hint_lbl)
 
-	var row := HBoxContainer.new()
-	row.add_theme_constant_override("separation", 8)
-	vb.add_child(row)
+	var row1 := HBoxContainer.new()
+	row1.add_theme_constant_override("separation", 8)
+	vb.add_child(row1)
 
+	# 移动端：直接调系统“另存为”，由用户选保存位置；桌面端：导出到默认文档目录
 	_patrol_export_btn = NeonStyle.make_button("", NeonStyle.NEON_AMBER, Vector2(0, 34), 12)
 	_patrol_export_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_patrol_export_btn.pressed.connect(_on_export_patrols_pressed)
-	row.add_child(_patrol_export_btn)
+	row1.add_child(_patrol_export_btn)
+
+	_patrol_saveas_btn = NeonStyle.make_button("", NeonStyle.NEON_CYAN, Vector2(0, 34), 12)
+	_patrol_saveas_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_patrol_saveas_btn.pressed.connect(_on_saveas_patrols_pressed)
+	row1.add_child(_patrol_saveas_btn)
+
+	var row2 := HBoxContainer.new()
+	row2.add_theme_constant_override("separation", 8)
+	vb.add_child(row2)
 
 	_patrol_open_btn = NeonStyle.make_button("", NeonStyle.NEON_CYAN, Vector2(0, 34), 12)
 	_patrol_open_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_patrol_open_btn.pressed.connect(_on_open_patrol_folder_pressed)
-	row.add_child(_patrol_open_btn)
+	row2.add_child(_patrol_open_btn)
 
 	_patrol_copy_btn = NeonStyle.make_button("", NeonStyle.NEON_GREEN, Vector2(0, 34), 12)
 	_patrol_copy_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_patrol_copy_btn.pressed.connect(_on_copy_patrol_path_pressed)
-	row.add_child(_patrol_copy_btn)
+	row2.add_child(_patrol_copy_btn)
 
 	_patrol_path_lbl = Label.new()
 	_patrol_path_lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
@@ -542,9 +554,27 @@ func _build_page_patrols(host: Control) -> void:
 	vb.add_child(_patrol_path_lbl)
 
 func _current_patrol_export_dir() -> String:
-	if _patrol_last_export_path != "" and FileAccess.file_exists(_patrol_last_export_path):
+	if _patrol_last_export_path != "" and not PatrolExporter.is_uri_path(_patrol_last_export_path) and FileAccess.file_exists(_patrol_last_export_path):
 		return _patrol_last_export_path.get_base_dir()
 	return PatrolExporter.source_dir_abs()
+
+## UI 里显示目标位置：本机路径原样显示，SAF URI 只显示文件名，避免一长串 content:// 刷屏
+func _patrol_display_path(p: String) -> String:
+	if p == "":
+		return ""
+	if not PatrolExporter.is_uri_path(p):
+		return p
+	var tail := p.get_file()
+	if tail == "":
+		var cut := p.rfind("#")
+		tail = p.substr(cut + 1) if cut >= 0 else p
+	tail = tail.uri_decode()
+	# SAF 返回的 URI 末段常常只是文档 ID（如 1、raw%3Axxx.jsonl），没有扩展名时用建议文件名兜底
+	if not tail.contains(".") and _patrol_last_export_name != "":
+		tail = _patrol_last_export_name
+	if tail == "":
+		return I18n.t("patrol_uri_target")
+	return I18n.t("patrol_uri_target") + " / " + tail
 
 func _refresh_patrols_page() -> void:
 	if _patrol_stats_lbl == null:
@@ -556,12 +586,18 @@ func _refresh_patrols_page() -> void:
 		"files": int(st.get("files", 0)),
 		"kb": "%.1f" % kb,
 	})
+	var mobile := MobileProfile.is_mobile()
+	var picker := PatrolExporter.supports_save_picker()
 	_patrol_hint_lbl.text = I18n.t("patrol_export_hint")
-	_patrol_export_btn.text = I18n.t("patrol_export_btn")
+	# 移动端主按钮直接走系统“另存为”；桌面端主按钮仍导出到默认文档目录
+	_patrol_export_btn.text = I18n.t("patrol_export_pick_btn") if (mobile and picker) else I18n.t("patrol_export_btn")
+	_patrol_saveas_btn.visible = picker and not mobile
+	_patrol_saveas_btn.text = I18n.t("patrol_saveas_btn")
+	_patrol_open_btn.visible = not mobile
 	_patrol_open_btn.text = I18n.t("patrol_open_btn")
 	_patrol_copy_btn.text = I18n.t("patrol_copy_btn")
-	if _patrol_last_export_path != "" and FileAccess.file_exists(_patrol_last_export_path):
-		_patrol_path_lbl.text = I18n.t("patrol_last_export_fmt", {"path": _patrol_last_export_path})
+	if _patrol_last_export_path != "" and (PatrolExporter.is_uri_path(_patrol_last_export_path) or FileAccess.file_exists(_patrol_last_export_path)):
+		_patrol_path_lbl.text = I18n.t("patrol_last_export_fmt", {"path": _patrol_display_path(_patrol_last_export_path)})
 		_patrol_path_lbl.add_theme_color_override("font_color", NeonStyle.NEON_GREEN)
 	else:
 		_patrol_path_lbl.text = I18n.t("patrol_source_fmt", {"path": PatrolExporter.source_dir_abs()})
@@ -574,22 +610,74 @@ func _patrol_error_text(code: String) -> String:
 		return I18n.t("patrol_err_dir")
 	if code == "cannot_write" or code == "write_failed":
 		return I18n.t("patrol_err_write")
+	if code == "no_target":
+		return I18n.t("patrol_pick_cancel")
 	return code
 
-func _on_export_patrols_pressed() -> void:
-	SfxManager.play("clack")
-	var res := PatrolExporter.export_all()
+## 打开系统“另存为”（Android 为 SAF，桌面为原生对话框）
+func _open_patrol_save_picker() -> bool:
+	var st := PatrolExporter.collect_stats()
+	if int(st.get("hands", 0)) <= 0:
+		_patrol_path_lbl.text = I18n.t("patrol_no_records")
+		_patrol_path_lbl.add_theme_color_override("font_color", NeonStyle.NEON_CRIMSON)
+		return false
+	var filters := PackedStringArray(["*.jsonl;JSONL;application/jsonl", "*.*;All Files;*/*"])
+	var suggested := PatrolExporter.timestamp_name()
+	_patrol_last_export_name = suggested
+	var ok := DisplayServer.file_dialog_show(
+		I18n.t("patrol_pick_title"),
+		"",
+		suggested,
+		false,
+		DisplayServer.FILE_DIALOG_MODE_SAVE_FILE,
+		filters,
+		Callable(self, "_on_patrol_save_picked")
+	)
+	if not ok:
+		# 系统对话框不可用：退回沙盒导出，至少不会丢数据
+		_finish_patrol_export(PatrolExporter.export_to_sandbox())
+		return false
+	_patrol_path_lbl.text = I18n.t("patrol_pick_waiting")
+	_patrol_path_lbl.add_theme_color_override("font_color", NeonStyle.NEON_CYAN)
+	return true
+
+func _on_patrol_save_picked(status: bool, paths: PackedStringArray, _filter_index: int) -> void:
+	if not status or paths.is_empty():
+		_patrol_path_lbl.text = I18n.t("patrol_pick_cancel")
+		_patrol_path_lbl.add_theme_color_override("font_color", NeonStyle.NEON_AMBER)
+		return
+	_finish_patrol_export(PatrolExporter.write_to(paths[0]))
+
+func _finish_patrol_export(res: Dictionary) -> void:
 	if bool(res.get("ok", false)):
 		_patrol_last_export_path = str(res.get("path", ""))
+		if not PatrolExporter.is_uri_path(_patrol_last_export_path):
+			_patrol_last_export_name = _patrol_last_export_path.get_file()
 		_refresh_patrols_page()
 		_patrol_path_lbl.text = I18n.t("patrol_export_ok_fmt", {
 			"hands": int(res.get("hands", 0)),
-			"path": _patrol_last_export_path,
+			"path": _patrol_display_path(_patrol_last_export_path),
 		})
 		_patrol_path_lbl.add_theme_color_override("font_color", NeonStyle.NEON_GREEN)
 	else:
 		_patrol_path_lbl.text = I18n.t("patrol_export_fail_fmt", {"reason": _patrol_error_text(str(res.get("error", "")))})
 		_patrol_path_lbl.add_theme_color_override("font_color", NeonStyle.NEON_CRIMSON)
+
+func _on_export_patrols_pressed() -> void:
+	SfxManager.play("clack")
+	# 移动端：让用户自己挑目录，不再默默写进应用私有目录
+	if MobileProfile.is_mobile() and PatrolExporter.supports_save_picker():
+		_open_patrol_save_picker()
+		return
+	_finish_patrol_export(PatrolExporter.export_all())
+
+func _on_saveas_patrols_pressed() -> void:
+	SfxManager.play("clack")
+	if PatrolExporter.supports_save_picker():
+		if _open_patrol_save_picker():
+			return
+		return
+	_finish_patrol_export(PatrolExporter.export_to_sandbox())
 
 func _on_open_patrol_folder_pressed() -> void:
 	SfxManager.play("hover")
