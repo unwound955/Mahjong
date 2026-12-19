@@ -14,6 +14,7 @@ func _init() -> void:
 	_test_shanten()
 	_test_engine_claims_and_scoring()
 	_test_report_tenpai_and_kan()
+	_test_riichi_after_pon()
 	_test_furiten_chankan_gangbao()
 	_test_gang_pay_and_wall_limit()
 	_test_dealer_rotation()
@@ -22,6 +23,7 @@ func _init() -> void:
 	_test_ai_matches()
 	_test_patrol_recording_and_replay()
 	_test_patrol_export()
+	_test_patrol_host_bridge()
 	print("===================================")
 	print("Passed: %d | Failed: %d" % [_passed, _failed])
 	quit(0 if _failed == 0 else 1)
@@ -288,6 +290,89 @@ func _test_report_tenpai_and_kan() -> void:
 	var acts4 := m4.get_self_actions(0)
 	_assert_eq(0 in acts4["ankan_types"], false, "报听后杠了会变听口不可暗杠")
 	_assert_eq(m4.do_ankan(0, 0), false, "变听口暗杠被拒")
+
+# ---------- 4.5 碰后报听 / 胡（drawn_tile_id == -1 的副露回合） ----------
+
+func _test_riichi_after_pon() -> void:
+	var m := _fresh_engine(7)
+	for s in range(4):
+		m.is_riichi[s] = false
+		m.wait_types[s] = []
+	# 1号手里有一对红中（108/109），0号打出红中（103? -> 27*4=108? 这里统一用 27 号牌型）
+	var zh_id := 27 * 4
+	m.hands[1] = _ids("234m 567p 789s 99s 11z")
+	m.hands[0] = _ids("234m 567p 789s 55s 1z 9p")
+	m.discards[0] = []
+	# 模拟 0 号打出红中、1 号碰
+	m.last_discard_seat = 0
+	m.last_discard_tile_id = zh_id
+	m.discards[0].append({"tile_id": zh_id, "is_riichi_tile": false, "is_tsumogiri": false, "called": false})
+	m._execute_open_meld(1, 0, zh_id, MatchEngine.MELD_PON)
+	_assert_eq(m.turn_seat, 1, "碰后轮到碰家")
+	_assert_eq(m.phase, MatchEngine.Phase.WAIT_SELF_ACTION, "碰后进入自家回合")
+	_assert_eq(m.drawn_tile_id, -1, "碰后没有摸牌 drawn_tile_id=-1")
+	_assert_eq(m.hands[1].size(), 11, "碰后手牌 11 张")
+	_assert_eq(m.melds[1].size(), 1, "碰后副露 1 组")
+
+	var acts := m.get_self_actions(1)
+	_assert_eq(bool(acts.get("can_riichi", false)), true, "碰后可以报听")
+	var riichi_tids: Array = acts.get("riichi_discards", [])
+	_assert_true(riichi_tids.size() >= 1, "碰后报听给出可打牌列表")
+	_assert_eq(bool(acts.get("can_tsumo", true)), false, "碰后不能直接自摸（没摸牌）")
+	# 非听牌选择不应出现在 riichi_discards
+	var nine_s_id: int = 26 * 4
+	_assert_true(nine_s_id in riichi_tids, "碰后报听舍牌包含 9 条")
+
+	var ok := m.do_discard(1, nine_s_id, true)
+	_assert_eq(ok, true, "碰后报听打牌成功")
+	_assert_eq(m.is_riichi[1], true, "碰后报听置位")
+	_assert_true(26 in m.wait_types[1], "碰后报听 9 条是听口之一")
+
+	# 碰后报听 → 别家打 9 条可以荣和
+	var ron_tid := 26 * 4 + 1
+	var opts := m._compute_claim_options(1, 2, ron_tid)
+	_assert_eq(bool(opts.get("can_ron", false)), true, "碰后报听可以荣和 9 条")
+	_assert_eq(int(opts.get("ron_eval", {}).get("hus", 0)), 9, "碰后报听荣和 9 胡")
+
+	# 碰后报听 → 自摸 9 条也可以胡
+	var m2 := _fresh_engine(7)
+	for s in range(4):
+		m2.is_riichi[s] = false
+		m2.wait_types[s] = []
+	m2.hands[1] = _ids("234m 567p 789s 99s 11z")
+	m2.discards[0] = []
+	m2.last_discard_seat = 0
+	m2.last_discard_tile_id = zh_id
+	m2._execute_open_meld(1, 0, zh_id, MatchEngine.MELD_PON)
+	var acts2 := m2.get_self_actions(1)
+	var tids2: Array = acts2.get("riichi_discards", [])
+	var discard9s: int = -1
+	for tid in tids2:
+		if int(tid) >> 2 == 26:
+			discard9s = int(tid)
+			break
+	_assert_true(discard9s >= 0, "碰后仍有报听舍牌 9 条")
+	if discard9s >= 0:
+		m2.do_discard(1, discard9s, true)
+	m2.phase = MatchEngine.Phase.WAIT_SELF_ACTION
+	m2.turn_seat = 1
+	m2.drawn_tile_id = 26 * 4 + 2
+	m2.hands[1].append(m2.drawn_tile_id)
+	_assert_eq(m2.can_tsumo(1), true, "碰后报听自摸 9 条可以胡")
+	var acts3 := m2.get_self_actions(1)
+	_assert_eq(bool(acts3.get("can_tsumo", false)), true, "碰后报听 self_actions 给出 can_tsumo")
+
+	# 碰后未听牌时不应误报 can_riichi
+	var m3 := _fresh_engine(7)
+	for s in range(4):
+		m3.is_riichi[s] = false
+	m3.hands[1] = _ids("123m 456p 789s 12s 55z")
+	m3.discards[0] = []
+	m3.last_discard_seat = 0
+	m3.last_discard_tile_id = 31 * 4
+	m3._execute_open_meld(1, 0, 31 * 4, MatchEngine.MELD_PON)
+	var acts4 := m3.get_self_actions(1)
+	_assert_eq(bool(acts4.get("can_riichi", true)), false, "碰后未听牌不能报听")
 
 # ---------- 5. 过胡 / 抢杠 / 暗杠包胡 ----------
 
@@ -834,3 +919,58 @@ func _test_patrol_export() -> void:
 	if FileAccess.file_exists(out_path):
 		DirAccess.remove_absolute(out_path)
 
+
+func _test_patrol_host_bridge() -> void:
+	# 鸿蒙宿主导出桥的请求 / 结果文件协议（纯文件握手，可在桌面直接测）
+	var rec_dir := ProjectSettings.globalize_path("user://patrols_test_dir")
+	var bdir := ProjectSettings.globalize_path("user://patrols_bridge_test")
+	if DirAccess.dir_exists_absolute(bdir):
+		PatrolExporter.bridge_cleanup(bdir)
+	var st := PatrolExporter.collect_stats(rec_dir)
+	var prep := PatrolExporter.bridge_prepare("koudian_test.jsonl", rec_dir, bdir)
+	_assert_true(bool(prep.get("ok", false)), "鸿蒙桥接：生成导出请求成功")
+	_assert_eq(int(prep.get("hands", 0)), int(st.get("hands", -1)), "鸿蒙桥接：请求携带全部牌谱局数")
+	var req_id := str(prep.get("id", ""))
+	_assert_true(req_id != "", "鸿蒙桥接：请求带唯一 id")
+	_assert_true(PatrolExporter.bridge_request_pending(bdir), "鸿蒙桥接：request.json 已写入")
+	var payload_abs := bdir.path_join(PatrolExporter.BRIDGE_PAYLOAD_FILE)
+	_assert_true(FileAccess.file_exists(payload_abs), "鸿蒙桥接：payload.jsonl 已写入")
+	_assert_eq(FileAccess.get_file_as_string(payload_abs).split("\n", false).size(), int(st.get("hands", -1)), "鸿蒙桥接：payload 行数与局数一致")
+	var req_text := FileAccess.get_file_as_string(bdir.path_join(PatrolExporter.BRIDGE_REQUEST_FILE))
+	var req_obj = JSON.parse_string(req_text)
+	_assert_eq(typeof(req_obj), TYPE_DICTIONARY, "鸿蒙桥接：request.json 是合法 JSON")
+	if typeof(req_obj) == TYPE_DICTIONARY:
+		_assert_eq(str(req_obj.get("id", "")), req_id, "鸿蒙桥接：请求 id 匹配")
+		_assert_eq(str(req_obj.get("name", "")), "koudian_test.jsonl", "鸿蒙桥接：请求携带建议文件名")
+		_assert_eq(str(req_obj.get("payload", "")), PatrolExporter.BRIDGE_PAYLOAD_FILE, "鸿蒙桥接：请求携带 payload 文件名")
+	_assert_eq(str(PatrolExporter.bridge_poll(bdir, req_id).get("state", "")), "waiting", "鸿蒙桥接：宿主未返回时 waiting")
+
+	# 模拟宿主取走 request.json
+	DirAccess.remove_absolute(bdir.path_join(PatrolExporter.BRIDGE_REQUEST_FILE))
+	_assert_true(not PatrolExporter.bridge_request_pending(bdir), "鸿蒙桥接：宿主取走请求后 pending=false")
+
+	# 宿主写回旧请求的结果：应忽略
+	var rp := bdir.path_join(PatrolExporter.BRIDGE_RESULT_FILE)
+	var rf := FileAccess.open(rp, FileAccess.WRITE)
+	rf.store_string(JSON.stringify({"id": "stale", "status": "ok", "uri": "file://docs/old.jsonl", "message": ""}))
+	rf.close()
+	_assert_eq(str(PatrolExporter.bridge_poll(bdir, req_id).get("state", "")), "waiting", "鸿蒙桥接：忽略旧 id 的结果")
+
+	# 宿主写回成功结果
+	rf = FileAccess.open(rp, FileAccess.WRITE)
+	rf.store_string(JSON.stringify({"id": req_id, "status": "ok", "uri": "file://docs/storage/Users/currentUser/Download/koudian_test.jsonl", "message": ""}))
+	rf.close()
+	var ok_res := PatrolExporter.bridge_poll(bdir, req_id)
+	_assert_eq(str(ok_res.get("state", "")), "ok", "鸿蒙桥接：解析成功结果")
+	_assert_eq(str(ok_res.get("uri", "")), "file://docs/storage/Users/currentUser/Download/koudian_test.jsonl", "鸿蒙桥接：返回系统所选 URI")
+	_assert_true(PatrolExporter.is_uri_path(str(ok_res.get("uri", ""))), "鸿蒙桥接：file://docs URI 识别为 URI")
+
+	# 取消
+	rf = FileAccess.open(rp, FileAccess.WRITE)
+	rf.store_string(JSON.stringify({"id": req_id, "status": "cancel", "uri": "", "message": ""}))
+	rf.close()
+	_assert_eq(str(PatrolExporter.bridge_poll(bdir, req_id).get("state", "")), "cancel", "鸿蒙桥接：解析取消结果")
+
+	PatrolExporter.bridge_cleanup(bdir)
+	_assert_true(not FileAccess.file_exists(payload_abs), "鸿蒙桥接：清理 payload")
+	_assert_true(not FileAccess.file_exists(rp), "鸿蒙桥接：清理 result.json")

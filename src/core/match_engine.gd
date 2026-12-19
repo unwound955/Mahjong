@@ -440,8 +440,10 @@ func get_self_actions(seat: int) -> Dictionary:
 			res["can_tsumo"] = true
 			res["tsumo_eval"] = ev
 
-	# 2. 报听：打出一张后听牌即可宣告
-	if not is_riichi[seat] and drawn_tile_id != -1:
+	# 2. 报听：打出一张后听牌即可宣告。
+	# 碰/吃之后 drawn_tile_id == -1（手牌 3n+2，只是没有“摸到的那张”），
+	# 同样允许打一张并报听；否则副露后就永远无法报听 / 胡牌。
+	if not is_riichi[seat] and h.size() % 3 == 2:
 		var counts := ShanxiRules.counts34_from_ids(h)
 		var tenpai_tids: Array[int] = []
 		var checked_types := {}

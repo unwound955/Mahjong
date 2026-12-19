@@ -14,6 +14,7 @@ import { TouchInput } from '../runtime/TouchInput';
 import { AxisInput } from '../runtime/AxisInput';
 import { localizedUIString } from '../runtime/LocalizedStrings';
 import { childHasExited, logInstanceState, reportExit, spawnedChildPid, spawnedChildLogDirectory } from '../runtime/Launch';
+import { PatrolExportBridge } from '../runtime/PatrolExportBridge';
 
 class GodotSurface extends XComponentController {
   prepareSurfaceRect: () => SurfaceRect | undefined = (): SurfaceRect | undefined => undefined;
@@ -105,6 +106,7 @@ struct Index {
   private mouseX: number = 0;
   private mouseY: number = 0;
   private axisInput: AxisInput = new AxisInput();
+  private patrolBridge: PatrolExportBridge | undefined = undefined;
   private metaPressed: boolean = false;
   private pressedKeys: Set<number> = new Set<number>();
   private lastClickTime: number = 0;
@@ -126,6 +128,7 @@ struct Index {
       this.imeWindow = undefined;
     }
     if (this.timer !== -1) { clearInterval(this.timer); this.timer = -1; }
+    if (this.patrolBridge !== undefined) { this.patrolBridge.stop(); this.patrolBridge = undefined; }
     this.releaseInput();
     this.controller.releaseSurface();
   }
@@ -211,6 +214,11 @@ struct Index {
       record(`native setup snapshot: arguments=${nativeArgs.length} permissions=${nativePermissions.length}`);
       this.controller.prepareSurfaceRect = (): SurfaceRect | undefined => this.prepareSurfaceRect();
       plugin.setup(nativeArgs, nativePermissions, packagedGame);
+      if (packagedGame) {
+        // Lets the game open the system file picker for patrol export.
+        this.patrolBridge = new PatrolExportBridge(context, paths.filesDir);
+        this.patrolBridge.start();
+      }
       record('engine setup accepted; waiting for surface/start state');
       this.ready = true;
       this.timer = setInterval(() => this.updateEngineState(context), 250);

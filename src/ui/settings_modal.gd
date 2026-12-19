@@ -79,6 +79,8 @@ var _patrol_copy_btn: Button
 var _patrol_path_lbl: Label
 var _patrol_last_export_path: String = ""
 var _patrol_last_export_name: String = ""
+## 鸿蒙宿主导出桥的进行中请求（非空表示正在等系统“保存到…”结果）
+var _patrol_bridge: Dictionary = {}
 
 # Footer
 var _exit_match_btn: Button
@@ -558,12 +560,16 @@ func _current_patrol_export_dir() -> String:
 		return _patrol_last_export_path.get_base_dir()
 	return PatrolExporter.source_dir_abs()
 
-## UI 里显示目标位置：本机路径原样显示，SAF URI 只显示文件名，避免一长串 content:// 刷屏
+## UI 里显示目标位置：本机路径原样显示，系统 URI 只显示文件名/相对路径，避免一长串 content:// 刷屏
 func _patrol_display_path(p: String) -> String:
 	if p == "":
 		return ""
 	if not PatrolExporter.is_uri_path(p):
 		return p
+	# 鸿蒙 DocumentViewPicker 返回 file://docs/storage/Users/currentUser/Downloads/xxx.jsonl 这类 URI
+	if p.begins_with("file://docs/"):
+		var rel := p.substr("file://docs/".length()).uri_decode()
+		return I18n.t("patrol_uri_target") + " / " + rel
 	var tail := p.get_file()
 	if tail == "":
 		var cut := p.rfind("#")
@@ -587,7 +593,7 @@ func _refresh_patrols_page() -> void:
 		"kb": "%.1f" % kb,
 	})
 	var mobile := MobileProfile.is_mobile()
-	var picker := PatrolExporter.supports_save_picker()
+	var picker := PatrolExporter.supports_save_picker() or PatrolExporter.supports_host_export_bridge()
 	_patrol_hint_lbl.text = I18n.t("patrol_export_hint")
 	# 移动端主按钮直接走系统“另存为”；桌面端主按钮仍导出到默认文档目录
 	_patrol_export_btn.text = I18n.t("patrol_export_pick_btn") if (mobile and picker) else I18n.t("patrol_export_btn")
@@ -614,13 +620,17 @@ func _patrol_error_text(code: String) -> String:
 		return I18n.t("patrol_pick_cancel")
 	return code
 
-## 打开系统“另存为”（Android 为 SAF，桌面为原生对话框）
+## 打开系统“另存为”（Android 为 SAF，鸿蒙为宿主桥接的系统文件选择器，桌面为原生对话框）
 func _open_patrol_save_picker() -> bool:
+	if not _patrol_bridge.is_empty():
+		return true
 	var st := PatrolExporter.collect_stats()
 	if int(st.get("hands", 0)) <= 0:
 		_patrol_path_lbl.text = I18n.t("patrol_no_records")
 		_patrol_path_lbl.add_theme_color_override("font_color", NeonStyle.NEON_CRIMSON)
 		return false
+	if PatrolExporter.supports_host_export_bridge():
+		return _open_patrol_host_bridge()
 	var filters := PackedStringArray(["*.jsonl;JSONL;application/jsonl", "*.*;All Files;*/*"])
 	var suggested := PatrolExporter.timestamp_name()
 	_patrol_last_export_name = suggested
@@ -663,19 +673,69 @@ func _finish_patrol_export(res: Dictionary) -> void:
 		_patrol_path_lbl.text = I18n.t("patrol_export_fail_fmt", {"reason": _patrol_error_text(str(res.get("error", "")))})
 		_patrol_path_lbl.add_theme_color_override("font_color", NeonStyle.NEON_CRIMSON)
 
+## 鸿蒙：把合并后的牌谱交给 ArkTS 宿主（PatrolExportBridge.ets），由系统文件选择器选文件夹保存
+func _open_patrol_host_bridge() -> bool:
+	var suggested := PatrolExporter.timestamp_name()
+	var prep := PatrolExporter.bridge_prepare(suggested)
+	if not bool(prep.get("ok", false)):
+		_patrol_path_lbl.text = I18n.t("patrol_no_records")
+		_patrol_path_lbl.add_theme_color_override("font_color", NeonStyle.NEON_CRIMSON)
+		return false
+	_patrol_last_export_name = suggested
+	prep["start_msec"] = Time.get_ticks_msec()
+	prep["accepted"] = false
+	_patrol_bridge = prep
+	_patrol_path_lbl.text = I18n.t("patrol_pick_waiting")
+	_patrol_path_lbl.add_theme_color_override("font_color", NeonStyle.NEON_CYAN)
+	return true
+
+func _process(_delta: float) -> void:
+	if _patrol_bridge.is_empty():
+		return
+	var bdir := str(_patrol_bridge.get("dir", ""))
+	if not PatrolExporter.bridge_request_pending(bdir):
+		_patrol_bridge["accepted"] = true
+	elif not bool(_patrol_bridge.get("accepted", false)) and Time.get_ticks_msec() - int(_patrol_bridge.get("start_msec", 0)) > PatrolExporter.BRIDGE_PICK_TIMEOUT_MSEC:
+		# 宿主没有接管（旧版宿主 / 平台不匹配）：清掉请求，退回沙盒导出，至少不丢数据
+		_patrol_bridge = {}
+		PatrolExporter.bridge_cleanup(bdir)
+		_finish_patrol_export(PatrolExporter.export_to_sandbox())
+		return
+	var res := PatrolExporter.bridge_poll(bdir, str(_patrol_bridge.get("id", "")))
+	var state := str(res.get("state", "waiting"))
+	if state == "waiting":
+		return
+	var pending := _patrol_bridge
+	_patrol_bridge = {}
+	PatrolExporter.bridge_cleanup(bdir)
+	if state == "ok":
+		_finish_patrol_export({
+			"ok": true, "path": str(res.get("uri", "")),
+			"hands": int(pending.get("hands", 0)), "files": int(pending.get("files", 0)),
+			"bytes": int(pending.get("bytes", 0)), "skipped": int(pending.get("skipped", 0)),
+			"uri": true,
+		})
+	elif state == "cancel":
+		_patrol_path_lbl.text = I18n.t("patrol_pick_cancel")
+		_patrol_path_lbl.add_theme_color_override("font_color", NeonStyle.NEON_AMBER)
+	else:
+		_finish_patrol_export({"ok": false, "error": "cannot_write"})
+
+func _patrol_picker_available() -> bool:
+	return PatrolExporter.supports_save_picker() or PatrolExporter.supports_host_export_bridge()
+
 func _on_export_patrols_pressed() -> void:
 	SfxManager.play("clack")
 	# 移动端：让用户自己挑目录，不再默默写进应用私有目录
-	if MobileProfile.is_mobile() and PatrolExporter.supports_save_picker():
+	if MobileProfile.is_mobile() and _patrol_picker_available():
 		_open_patrol_save_picker()
 		return
 	_finish_patrol_export(PatrolExporter.export_all())
 
 func _on_saveas_patrols_pressed() -> void:
 	SfxManager.play("clack")
-	if PatrolExporter.supports_save_picker():
-		if _open_patrol_save_picker():
-			return
+	if _patrol_picker_available():
+		_open_patrol_save_picker()
 		return
 	_finish_patrol_export(PatrolExporter.export_to_sandbox())
 

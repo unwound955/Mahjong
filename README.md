@@ -43,11 +43,11 @@ godot --headless --path . --export-release "Windows Desktop" "dist/山西扣点�
 
 ### 自动化测试
 
-规则、状态机、AI 与牌谱共 394 项 headless 测试：
+规则、状态机、AI 与牌谱共 431 项 headless 测试：
 
 ```powershell
 godot --headless --path . --script tests/run_tests.gd
-# 期望输出：Passed: 394 | Failed: 0
+# 期望输出：Passed: 431 | Failed: 0
 ```
 
 界面冒烟（四语言文案键完整性）用场景方式跑：
@@ -78,6 +78,7 @@ godot --headless --path . --export-release "Android" "dist/山西扣点麻将.ap
 2. 把 PCK 复制为 `port/harmonyos/entry/src/main/resources/rawfile/template.pck`。
 3. 从模板中取回 `entry/libs/arm64-v8a/libgodot.so`（体积大，未纳入版本库）。
 4. 用 DevEco Studio 打开 `port/harmonyos`，登录华为账号后自动签名，或自行配置签名证书与 Profile，再构建安装。
+5. 鸿蒙版牌谱导出由宿主 `entry/src/main/ets/runtime/PatrolExportBridge.ets` 接管：游戏在 `user://patrols_bridge` 写入请求，宿主拉起系统 `DocumentViewPicker.save()` 让用户选文件夹并落盘。修改宿主工程后需连同 `libentry.so` 一起重新打 HAP。
 
 更细的流程、踩坑记录与重新打包命令见 [`docs/mobile_port.md`](docs/mobile_port.md)。
 
@@ -100,7 +101,7 @@ godot --headless --path . --export-release "Android" "dist/山西扣点麻将.ap
 ## 牌谱与 AI 训练
 
 - 牌谱默认写入 `user://patrols/patrols_YYYYMMDD.jsonl`。Windows 在 `%APPDATA%\Godot\app_userdata\山西扣点麻将 · Shanxi Koudian Mahjong\patrols\`；Android/HarmonyOS 在应用私有目录（`/data/data/<包名>/files/patrols`）。
-- **手机上导出不用连电脑**：设置 → 牌谱 → 「导出到…」会拉起系统文件选择器（Android 走 SAF），自己挑「下载」或网盘目录保存；桌面端则是「导出全部牌谱」+「另存为…」，也可「打开文件夹」直接定位。系统对话框不可用的环境（如鸿蒙宿主）自动回退到应用私有目录 `user://exports`，并在页面显示完整路径。
+- **手机上导出不用连电脑**：设置 → 牌谱 → 「导出到…」会拉起系统文件选择器（Android 走 SAF，HarmonyOS Next 走宿主桥接的 `DocumentViewPicker`），自己挑「下载」或任意文件夹保存；桌面端则是「导出全部牌谱」+「另存为…」，也可「打开文件夹」直接定位。宿主桥接不可用时（旧宿主）自动回退到应用私有目录 `user://exports`，并在页面显示完整路径。
 - 格式为一行一局，可直接用于行为克隆、策略评估或作为自对弈的初始数据。
 - 重放校验：`godot --headless --path . --script tools/replay_patrols.gd -- user://patrols`。
 - 训练脚本见 `train/train_policy.py`，山西扣点这套网络的实际训练过程、指标与结论见 [`docs/train_koudian.md`](docs/train_koudian.md)（上游日式立直版方案见 [`docs/train.md`](docs/train.md)）。
