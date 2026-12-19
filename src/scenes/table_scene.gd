@@ -25,10 +25,13 @@ var _client_riichi_furiten: bool = false
 var _client_visible_counts34: Array[int] = []
 var _client_final_standings: Array[Dictionary] = []
 var _client_revealed_hands: Array = []
+var _client_last_hand_index: int = -1
 var _match_seed: int = 0
 
 # Interaction state
 var _riichi_arm_mode: bool = false
+## 本局已播报过报听演出的座位（防止重复播报报听语音/切入动画；每局开始时重置）
+var _riichi_fx_announced: Array[bool] = [false, false, false, false]
 var _ai_timer: float = 0.0
 var _busy_waiting: bool = false
 var _hovered_tile_id: int = -1
@@ -58,6 +61,8 @@ var _seat_name_lbls: Array[Label] = []
 var _seat_bubbles: Array[PanelContainer] = []
 var _seat_bubble_lbls: Array[Label] = []
 var _seat_bubble_timers: Array[float] = [0.0, 0.0, 0.0, 0.0]
+var _seat_riichi_badges: Array[PanelContainer] = []
+var _seat_riichi_badge_lbls: Array[Label] = []
 
 # Dynamic 2D player hand & action overlays (table felt, compass, rivers, melds & opp hands live in _table_3d)
 var _player_hand_layer: Control
@@ -188,6 +193,8 @@ func _logical_to_visual_seat(seat: int) -> int:
 
 func _start_new_match() -> void:
 	_riichi_arm_mode = false
+	_riichi_fx_announced.fill(false)
+	_client_last_hand_index = -1
 	_round_stats_recorded = false
 	_match_stats_recorded = false
 	_match_replay_id = int(Time.get_unix_time_from_system())
@@ -388,6 +395,8 @@ func _build_seat_huds() -> void:
 	_seat_name_lbls.clear()
 	_seat_bubbles.clear()
 	_seat_bubble_lbls.clear()
+	_seat_riichi_badges.clear()
+	_seat_riichi_badge_lbls.clear()
 
 	for s in range(4):
 		var prof := seat_chars[s % seat_chars.size()]
@@ -413,6 +422,21 @@ func _build_seat_huds() -> void:
 		wbadge.add_child(wlbl)
 		_seat_wind_lbls.append(wlbl)
 
+		# 报听常驻标记（左上角）：玩家一旦报听，本局内一直显示，直到下一局重置
+		var rbadge := PanelContainer.new()
+		var rsb := NeonStyle.panel(NeonStyle.NEON_AMBER, Color("#3a2000", 0.97), 2, 2)
+		rsb.shadow_color = Color(1.0, 0.72, 0.25, 0.6)
+		rsb.shadow_size = 4
+		rbadge.add_theme_stylebox_override("panel", rsb)
+		rbadge.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		rbadge.visible = false
+		var rlbl := Label.new()
+		rlbl.text = I18n.t("riichi_badge")
+		NeonStyle.apply_label(rlbl, 10, Color("#ffe9a8"))
+		rbadge.add_child(rlbl)
+		_seat_riichi_badges.append(rbadge)
+		_seat_riichi_badge_lbls.append(rlbl)
+
 		var nlbl := Label.new()
 		nlbl.clip_text = true
 		NeonStyle.apply_label(nlbl, 12, Color.WHITE)
@@ -424,6 +448,8 @@ func _build_seat_huds() -> void:
 		av_wrap.custom_minimum_size = Vector2(72, 58)
 		wbadge.position = Vector2(52, 0)
 		av_wrap.add_child(wbadge)
+		rbadge.position = Vector2(0, 0)
+		av_wrap.add_child(rbadge)
 		vb.add_child(av_wrap)
 		nlbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 		vb.add_child(nlbl)
@@ -647,11 +673,19 @@ func _execute_discard_with_fx(seat: int, tile_id: int, declare_riichi: bool) -> 
 	_chi_picker_panel.visible = false
 	_wait_helper_panel.visible = false
 
+	var was_riichi := seat >= 0 and seat < engine.is_riichi.size() and bool(engine.is_riichi[seat])
 	var ok := engine.do_discard(seat, tile_id, declare_riichi)
 	if not ok:
 		return
-
-	if declare_riichi:
+	# 以引擎状态的实际变化为准：只有「本张牌从没报听变成已报听」才播报报听语音/切入，
+	# 已报听玩家之后的每次摸切一律走普通出牌分支，不再重复播报。
+	var rlist_ok := seat >= 0 and seat < engine.is_riichi.size()
+	var declared_now := (not was_riichi) and rlist_ok and bool(engine.is_riichi[seat])
+	if declared_now and seat < _riichi_fx_announced.size() and _riichi_fx_announced[seat]:
+		declared_now = false
+	if declared_now:
+		if seat < _riichi_fx_announced.size():
+			_riichi_fx_announced[seat] = true
 		SfxManager.play("riichi")
 		_update_dynamic_bgm()
 		var prof := seat_chars[seat]
@@ -922,6 +956,16 @@ func _refresh_seat_huds() -> void:
 		_seat_wind_lbls[vs].text = I18n.t("wind_%d" % sw)
 		_seat_wind_lbls[vs].add_theme_color_override("font_color", NeonStyle.NEON_AMBER if sw == 0 else NeonStyle.NEON_CYAN)
 		_seat_name_lbls[vs].text = _seat_display_name(s)
+		# 已报听座位常驻「听」标记，方便一眼看出谁听了
+		var seat_listening := s < engine.is_riichi.size() and bool(engine.is_riichi[s])
+		if vs < _seat_riichi_badges.size():
+			_seat_riichi_badges[vs].visible = seat_listening
+			_seat_riichi_badge_lbls[vs].text = I18n.t("riichi_badge")
+			var r_col := NeonStyle.NEON_AMBER if is_active else Color("#ffcf6e")
+			var rsb := NeonStyle.panel(r_col, Color("#3a2000", 0.97), 2, 2)
+			rsb.shadow_color = Color(1.0, 0.72, 0.25, 0.6)
+			rsb.shadow_size = 4
+			_seat_riichi_badges[vs].add_theme_stylebox_override("panel", rsb)
 
 		var expr := "neutral"
 		if engine.is_riichi[s]:
@@ -1871,6 +1915,7 @@ func _advance_round_as_authority() -> void:
 		_result_restore_btn.visible = false
 	_round_stats_recorded = false
 	_manual_hand_order.clear()
+	_riichi_fx_announced.fill(false)
 	var cont := engine.advance_next_round()
 	if cont:
 		_update_dynamic_bgm()
@@ -1907,6 +1952,7 @@ func _build_sanitized_snapshot_for_seat(seat: int) -> Dictionary:
 		"kuitan_allowed": engine.rules.kuitan_allowed,
 		"round_wind": engine.round_wind,
 		"round_index": engine.round_index,
+		"hand_index": engine.hand_index,
 		"dealer_seat": engine.dealer_seat,
 		"honba": engine.honba,
 		"riichi_sticks": engine.riichi_sticks,
@@ -1956,8 +2002,12 @@ func _on_net_snapshot_received(snap: Dictionary) -> void:
 	var next_rw := int(snap.get("round_wind", 0))
 	var next_ri := int(snap.get("round_index", 0))
 	var next_hb := int(snap.get("honba", 0))
-	if next_rw != engine.round_wind or next_ri != engine.round_index or next_hb != engine.honba:
+	var next_hi := int(snap.get("hand_index", 0))
+	if next_rw != engine.round_wind or next_ri != engine.round_index or next_hb != engine.honba or next_hi != _client_last_hand_index:
 		_manual_hand_order.clear()
+		_riichi_fx_announced.fill(false)
+	_client_last_hand_index = next_hi
+	engine.hand_index = next_hi
 	engine.round_wind = next_rw
 	engine.round_index = next_ri
 	engine.dealer_seat = int(snap.get("dealer_seat", 0))
@@ -2056,6 +2106,10 @@ func _on_net_fx_event_received(ev: Dictionary) -> void:
 			if Settings.discard_shake_enabled:
 				_vfx.trigger_shake(1.5, 0.06)
 		"riichi":
+			if s >= 0 and s < _riichi_fx_announced.size():
+				if _riichi_fx_announced[s]:
+					return
+				_riichi_fx_announced[s] = true
 			SfxManager.play("riichi")
 			if s >= 0 and s < seat_chars.size():
 				var prof := seat_chars[s]

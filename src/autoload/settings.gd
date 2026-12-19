@@ -37,7 +37,7 @@ var _contrast_rect: ColorRect = null
 var _contrast_mat: ShaderMaterial = null
 
 # Solo match rule defaults (configurable inside Settings modal)
-var match_mode: String = "4p_east"     # 山西扣点：4p_single（一局）/ 4p_east（四局）/ 4p_south（八局）
+var match_mode: String = "4p_east"     # 山西扣点：4p_single（一局）/ 4p_east（一圈）/ 4p_south（两圈）
 var ai_difficulty: String = "normal"   # "easy", "normal", "hard", "master"
 var aka_dora_enabled: bool = false
 var kuitan_allowed: bool = false

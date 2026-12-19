@@ -2,7 +2,7 @@ class_name RulesConfig
 extends RefCounted
 ## 山西扣点（朔州版）规则配置：固定四人、136 张、起始 10000 分、无赤宝牌、无吃。
 
-var match_mode: String = "4p_east"   # "4p_single"（一局）/ "4p_east"（四局）/ "4p_south"（八局）
+var match_mode: String = "4p_east"   # "4p_single"（一局）/ "4p_east"（一圈）/ "4p_south"（两圈）；一圈=四家各坐一次庄
 var player_count: int = 4
 var starting_points: int = 10000
 var kuitan_allowed: bool = false
@@ -33,10 +33,11 @@ func is_sanma() -> bool:
 	return false
 
 func max_round_wind() -> int:
-	# 0 = 只打东风圈（4 局）；1 = 东风 + 南风（8 局）
+	# 圈数-1：0 = 一圈（四家各坐庄 1 次）；1 = 两圈（四家各坐庄 2 次）
 	return 1 if match_mode == "4p_south" else 0
 
 func max_rounds_in_wind() -> int:
+	# 每圈的庄次数（4 = 四家各坐庄一次）；连庄不占用新的庄次
 	if match_mode == "4p_single":
 		return 1
 	return 4

@@ -468,6 +468,7 @@ func _test_gang_pay_and_wall_limit() -> void:
 # ---------- 7. 坐庄 ----------
 
 func _test_dealer_rotation() -> void:
+	# 扣点轮庄：庄家位 0，旁家 1 荣和 → 庄家下家（1）坐庄
 	var m := _fresh_engine(7)
 	m.hands[1] = _ids("123m 456m 789p 123s 7m")
 	m.is_riichi[1] = true
@@ -475,12 +476,55 @@ func _test_dealer_rotation() -> void:
 	var ev := m._eval_win(1, 6, false, false, 24)
 	m._settle_win(1, 0, false, ev, 24, false, false)
 	m.advance_next_round()
-	_assert_eq(m.dealer_seat, 1, "谁胡谁坐庄")
+	_assert_eq(m.dealer_seat, 1, "闲家胡：庄家下家坐庄")
 
+	# 闲家 2 胡牌 → 仍由庄家下家（1）坐庄，而不是胡牌者坐庄
+	var m3 := _fresh_engine(7)
+	m3.phase = MatchEngine.Phase.ROUND_OVER
+	m3.last_round_result = {"type": "ron", "winner": 2}
+	_assert_true(m3.advance_next_round(), "闲家胡后继续下一局")
+	_assert_eq(m3.dealer_seat, 1, "闲家胡不由胡牌者坐庄")
+
+	# 庄家自摸 → 连庄
+	var md := _fresh_engine(7)
+	md.phase = MatchEngine.Phase.ROUND_OVER
+	md.last_round_result = {"type": "tsumo", "winner": 0}
+	_assert_true(md.advance_next_round(), "庄家胡后继续下一局")
+	_assert_eq(md.dealer_seat, 0, "庄家胡连庄")
+	_assert_eq(md.round_index, 0, "连庄不推进一圈")
+
+	# 黄庄（流局）→ 继续当庄（朔州扣点点）
 	var m2 := _fresh_engine(7)
 	m2._finish_exhaustive_draw()
 	m2.advance_next_round()
-	_assert_eq(m2.dealer_seat, 1, "黄庄下家坐庄")
+	_assert_eq(m2.dealer_seat, 0, "黄庄继续当庄")
+
+	# 一圈 = 四家各坐一次庄；连庄只加手数，不推进一圈；四家坐完后结束
+	var mc := MatchEngine.new()
+	mc.start_match(RulesConfig.from_mode("4p_east"), 321)
+	var dealer_seq: Array[int] = [mc.dealer_seat]
+	var total_hands := 1
+	mc.phase = MatchEngine.Phase.ROUND_OVER
+	mc.last_round_result = {"type": "tsumo", "winner": mc.dealer_seat}
+	_assert_true(mc.advance_next_round(), "一圈：庄家自摸后继续")
+	total_hands += 1
+	mc.phase = MatchEngine.Phase.ROUND_OVER
+	mc.last_round_result = {"type": "draw"}
+	_assert_true(mc.advance_next_round(), "一圈：黄庄后继续")
+	total_hands += 1
+	var guard := 0
+	while guard < 12:
+		guard += 1
+		mc.phase = MatchEngine.Phase.ROUND_OVER
+		mc.last_round_result = {"type": "ron", "winner": (mc.dealer_seat + 1) % 4}
+		total_hands += 1
+		if not mc.advance_next_round():
+			break
+		dealer_seq.append(mc.dealer_seat)
+	_assert_eq(mc.phase, MatchEngine.Phase.MATCH_OVER, "一圈：四家各坐庄一次后结束")
+	_assert_eq(dealer_seq, [0, 1, 2, 3] as Array[int], "一圈：庄序按下家依次轮转")
+	_assert_eq(total_hands - 1, 6, "一圈：2 次连庄额外加手，共 6 局（庄0 3 局 + 庄1/2/3 各 1 局）")
+	_assert_eq(mc.round_wind, 1, "一圈打完后圈数 +1（触发结束）")
 
 # ---------- 7.5 新规则（2026-12 调整）----------
 

@@ -4,7 +4,7 @@
 `user://patrols/patrols_YYYYMMDD.jsonl` 追加一行（Windows 实际路径通常是
 `%APPDATA%\Godot\app_userdata\山西扣点麻将 · Shanxi Koudian Mahjong\patrols\`）。
 
-- 一局（一个 hand）一条记录；四局/八局战会得到多条记录。
+- 一局（一个 hand）一条记录；一圈/两圈战（含连庄额外局）会得到多条记录。
 - 事件只在内存中累积，每局结束才做一次文件追加，不在出牌/摸牌循环里做磁盘 I/O。
 - 不保存整副牌山；`seed` 是本局洗牌种子，`dealer` 是庄家，`start_scores` 是起始分数。
 

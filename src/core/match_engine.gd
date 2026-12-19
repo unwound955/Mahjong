@@ -13,7 +13,8 @@ extends RefCounted
 ##   · 抢杠：加杠牌点 ≥7 且被听口者要 → 按点炮结算；暗杠包胡：未报听者暗杠被听口者要 → 包胡
 ##   · 杠分即时结算（明杠牌点、暗杠牌点×2，三家各出）
 ##   · 黄庄：牌墙剩 6 墩（12 张）+ 每开一杠多留 1 墩（2 张）起不能摸
-##   · 坐庄：谁胡谁坐庄；黄庄由下家坐庄
+##   · 坐庄（扣点轮庄）：庄家胡牌或黄庄则连庄；闲家胡牌由庄家下家坐庄
+##   · 一圈 = 四家各坐一次庄（连庄只加打、不换庄、不推进一圈）；一圈 = 4 个庄次，两圈 = 8 个庄次
 
 enum Phase {
 	IDLE,
@@ -1116,14 +1117,20 @@ func advance_next_round() -> bool:
 	if rules.match_mode in ["single", "4p_single", "3p_single", "4p_single_round"]:
 		phase = Phase.MATCH_OVER
 		return false
-	# 坐庄：谁胡谁坐庄；黄庄由下家坐庄
-	if str(last_round_result.get("type", "")) == "tsumo" or str(last_round_result.get("type", "")) == "ron":
-		dealer_seat = int(last_round_result.get("winner", dealer_seat))
-	else:
-		dealer_seat = (dealer_seat + 1) % player_count
+	# 扣点轮庄：庄家胡牌或黄庄继续连庄；闲家胡牌则庄家下家坐庄。
+	# 连庄只加打一局，不换庄、不推进一圈；只有换庄才会推进一圈计数。
+	var rtype := str(last_round_result.get("type", ""))
+	var renchan := true
+	if rtype == "tsumo" or rtype == "ron":
+		var winner := int(last_round_result.get("winner", dealer_seat))
+		renchan = (winner == dealer_seat)
 	honba = 0
 	riichi_sticks = 0
 	hand_index += 1
+	if renchan:
+		start_round()
+		return true
+	dealer_seat = (dealer_seat + 1) % player_count
 	round_index += 1
 	if round_index >= rules.max_rounds_in_wind():
 		round_index = 0
