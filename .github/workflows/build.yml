@@ -1,0 +1,395 @@
+name: Build packages
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version_name:
+        description: "版本名（留空沿用 export_presets.cfg，例如 1.5.1）"
+        required: false
+        default: ""
+      version_code:
+        description: "Android versionCode（留空沿用 export_presets.cfg，例如 13）"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  GODOT_VERSION: "4.7.2"
+  GODOT_CHANNEL: "stable"
+
+jobs:
+  test:
+    name: Test (Godot headless)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Cache Godot
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/godot-ci
+          key: godot-${{ env.GODOT_VERSION }}-${{ runner.os }}-${{ hashFiles('.github/scripts/setup_godot.sh') }}
+
+      - name: Setup Godot
+        run: bash .github/scripts/setup_godot.sh
+
+      - name: Import project
+        run: '"$GODOT_BIN" --headless --path . --import'
+
+      - name: Run headless tests
+        run: '"$GODOT_BIN" --headless --path . --script tests/run_tests.gd'
+
+      - name: UI smoke test
+        run: '"$GODOT_BIN" --headless --path . res://tests/smoke_ui.tscn'
+
+  build-android:
+    name: Build Android APK
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Cache Godot and templates
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/godot-ci
+            ~/.local/share/godot/export_templates
+          key: godot-${{ env.GODOT_VERSION }}-templates-${{ runner.os }}-${{ hashFiles('.github/scripts/setup_godot.sh') }}
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK packages
+        run: |
+          set -euo pipefail
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager --install "platforms;android-36" "build-tools;36.1.0" "platform-tools"
+
+      - name: Setup Godot and export templates
+        run: bash .github/scripts/setup_godot.sh --with-templates
+
+      - name: Prepare Android template and signing
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          VERSION_NAME_INPUT: ${{ inputs.version_name }}
+          VERSION_CODE_INPUT: ${{ inputs.version_code }}
+        run: |
+          set -euo pipefail
+          export ANDROID_HOME="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          export ANDROID_SDK_ROOT="${ANDROID_HOME}"
+          if [ -z "${ANDROID_HOME}" ]; then
+            echo "Android SDK path not found" >&2
+            exit 1
+          fi
+          {
+            echo "ANDROID_HOME=${ANDROID_HOME}"
+            echo "ANDROID_SDK_ROOT=${ANDROID_HOME}"
+            echo "JAVA_HOME=${JAVA_HOME}"
+          } >> "$GITHUB_ENV"
+
+          # Extract Godot's Android build template (ignored by git) into android/build.
+          rm -rf android/build
+          mkdir -p android/build
+          unzip -q "${GODOT_TEMPLATE_DIR}/android_source.zip" -d android/build
+          chmod +x android/build/gradlew
+          printf 'sdk.dir=%s\n' "${ANDROID_HOME}" > android/build/local.properties
+
+          # Debug keystore required by Godot editor settings.
+          mkdir -p "$HOME/.android" "$RUNNER_TEMP/signing"
+          keytool -genkeypair -noprompt \
+            -keystore "$HOME/.android/debug.keystore" \
+            -storepass android -keypass android -alias androiddebugkey \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US" >/dev/null 2>&1
+
+          if [ -n "${KEYSTORE_B64:-}" ]; then
+            printf '%s' "${KEYSTORE_B64}" | base64 -d > "$RUNNER_TEMP/signing/release.keystore"
+            SIGN_KEYSTORE="$RUNNER_TEMP/signing/release.keystore"
+            SIGN_ALIAS="${KEY_ALIAS:-koudian}"
+            SIGN_PASSWORD="${KEYSTORE_PASSWORD:-koudian123}"
+            SIGN_TAG="release-signed"
+          else
+            SIGN_KEYSTORE="$RUNNER_TEMP/signing/ci-debug.keystore"
+            keytool -genkeypair -noprompt \
+              -keystore "$SIGN_KEYSTORE" \
+              -storepass android -keypass android -alias ci \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=CI Debug,O=Mahjong,C=CN" >/dev/null 2>&1
+            SIGN_ALIAS="ci"
+            SIGN_PASSWORD="android"
+            SIGN_TAG="ci-debug-signed"
+            echo "::warning::ANDROID_KEYSTORE_BASE64 未配置，APK 将使用 CI 临时密钥签名，无法覆盖安装本地发布版。配置方法见 docs/ci_build.md。"
+          fi
+          {
+            echo "SIGN_KEYSTORE=${SIGN_KEYSTORE}"
+            echo "SIGN_ALIAS=${SIGN_ALIAS}"
+            echo "SIGN_PASSWORD=${SIGN_PASSWORD}"
+            echo "SIGN_TAG=${SIGN_TAG}"
+          } >> "$GITHUB_ENV"
+
+          mkdir -p "$HOME/.config/godot"
+          cat > "$HOME/.config/godot/editor_settings-4.7.tres" <<EOF
+          [gd_resource type="EditorSettings" format=3]
+
+          [resource]
+          export/android/android_sdk_path = "${ANDROID_HOME}"
+          export/android/java_sdk_path = "${JAVA_HOME}"
+          export/android/debug_keystore = "${HOME}/.android/debug.keystore"
+          export/android/debug_keystore_user = "androiddebugkey"
+          export/android/debug_keystore_pass = "android"
+          EOF
+
+          ARGS=(--preset export_presets.cfg --keystore "${SIGN_KEYSTORE}" --alias "${SIGN_ALIAS}" --password "${SIGN_PASSWORD}" --signed true)
+          if [ -n "${VERSION_NAME_INPUT}" ]; then
+            ARGS+=(--version-name "${VERSION_NAME_INPUT}")
+          fi
+          if [ -n "${VERSION_CODE_INPUT}" ]; then
+            ARGS+=(--version-code "${VERSION_CODE_INPUT}")
+          fi
+          python3 .github/scripts/ci_patch_presets.py "${ARGS[@]}"
+
+          VERSION_NAME="${VERSION_NAME_INPUT}"
+          if [ -z "${VERSION_NAME}" ]; then
+            VERSION_NAME=$(grep -m1 '^version/name=' export_presets.cfg | cut -d'"' -f2)
+          fi
+          echo "VERSION_NAME=${VERSION_NAME}" >> "$GITHUB_ENV"
+
+      - name: Import project
+        run: '"$GODOT_BIN" --headless --path . --import'
+
+      - name: Export Android APK
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          OUT="dist/ShanxiKoudian_v${VERSION_NAME}_android_${SIGN_TAG}.apk"
+          "$GODOT_BIN" --headless --path . --export-release "Android" "$OUT"
+          test -s "$OUT"
+          echo "APK_PATH=${OUT}" >> "$GITHUB_ENV"
+
+      - name: Verify APK signature
+        run: |
+          set -euo pipefail
+          APKSIGNER=$(find "${ANDROID_HOME}/build-tools" -name apksigner -type f | sort -V | tail -1)
+          "${APKSIGNER}" verify --verbose --print-certs "${APK_PATH}"
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: ShanxiKoudian-android
+          path: ${{ env.APK_PATH }}
+          if-no-files-found: error
+
+  build-windows:
+    name: Build Windows package
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Cache Godot and templates
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/godot-ci
+            ~/.local/share/godot/export_templates
+          key: godot-${{ env.GODOT_VERSION }}-templates-${{ runner.os }}-${{ hashFiles('.github/scripts/setup_godot.sh') }}
+
+      - name: Setup Godot and export templates
+        run: bash .github/scripts/setup_godot.sh --with-templates
+
+      - name: Import and export Windows build
+        env:
+          VERSION_NAME_INPUT: ${{ inputs.version_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          "$GODOT_BIN" --headless --path . --import
+          VERSION_NAME="${VERSION_NAME_INPUT}"
+          if [ -z "${VERSION_NAME}" ]; then
+            VERSION_NAME=$(grep -m1 '^version/name=' export_presets.cfg | cut -d'"' -f2)
+          fi
+          "$GODOT_BIN" --headless --path . --export-release "Windows Desktop" "dist/ShanxiKoudian.exe"
+          test -s dist/ShanxiKoudian.exe
+          ZIP="dist/ShanxiKoudian_v${VERSION_NAME}_windows.zip"
+          (cd dist && zip -9 -q "$(basename "${ZIP}")" ShanxiKoudian.exe)
+          test -s "${ZIP}"
+          echo "WINDOWS_ZIP=${ZIP}" >> "$GITHUB_ENV"
+
+      - name: Upload Windows package
+        uses: actions/upload-artifact@v4
+        with:
+          name: ShanxiKoudian-windows
+          path: ${{ env.WINDOWS_ZIP }}
+          if-no-files-found: error
+
+  build-harmony:
+    name: Build HarmonyOS HAP (unsigned)
+    needs: test
+    if: ${{ vars.HARMONY_CLT_URL != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Cache Godot
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/godot-ci
+          key: godot-${{ env.GODOT_VERSION }}-${{ runner.os }}-${{ hashFiles('.github/scripts/setup_godot.sh') }}
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Setup Godot
+        run: bash .github/scripts/setup_godot.sh
+
+      - name: Prepare PCK, runtime and manifest
+        env:
+          VERSION_NAME_INPUT: ${{ inputs.version_name }}
+          VERSION_CODE_INPUT: ${{ inputs.version_code }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          "$GODOT_BIN" --headless --path . --import
+          "$GODOT_BIN" --headless --path . --export-pack "Windows Desktop" "dist/ShanxiKoudian.pck"
+          test -s dist/ShanxiKoudian.pck
+
+          mkdir -p port/harmonyos/entry/libs/arm64-v8a port/harmonyos/entry/src/main/resources/rawfile
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/ohos_runtime.zip" \
+            "https://github.com/oheco/godot/releases/download/4.7.2-ohos.11/openharmony_release_arm64-v8a.zip"
+          unzip -j -o "$RUNNER_TEMP/ohos_runtime.zip" "entry/libs/arm64-v8a/libgodot.so" \
+            -d port/harmonyos/entry/libs/arm64-v8a
+          test -s port/harmonyos/entry/libs/arm64-v8a/libgodot.so
+
+          cp dist/ShanxiKoudian.pck port/harmonyos/entry/src/main/resources/rawfile/template.pck
+          find port/harmonyos -name '*.import' -delete
+
+          ARGS=(--harmony-app port/harmonyos/AppScope/app.json5)
+          if [ -n "${VERSION_NAME_INPUT}" ]; then
+            ARGS+=(--version-name "${VERSION_NAME_INPUT}")
+          fi
+          if [ -n "${VERSION_CODE_INPUT}" ]; then
+            ARGS+=(--version-code "${VERSION_CODE_INPUT}")
+          fi
+          python3 .github/scripts/ci_patch_presets.py "${ARGS[@]}"
+
+      - name: Download HarmonyOS Command Line Tools
+        env:
+          HARMONY_CLT_URL: ${{ vars.HARMONY_CLT_URL }}
+          HARMONY_CLT_TOKEN: ${{ secrets.HARMONY_CLT_TOKEN }}
+          HARMONY_CLT_SHA256: ${{ vars.HARMONY_CLT_SHA256 }}
+        run: |
+          set -euo pipefail
+          if [ -n "${HARMONY_CLT_TOKEN:-}" ]; then
+            curl -fsSL --retry 3 -H "Authorization: Bearer ${HARMONY_CLT_TOKEN}" \
+              -o "$RUNNER_TEMP/harmony-clt.pkg" "$HARMONY_CLT_URL"
+          else
+            curl -fsSL --retry 3 -o "$RUNNER_TEMP/harmony-clt.pkg" "$HARMONY_CLT_URL"
+          fi
+          if [ -n "${HARMONY_CLT_SHA256:-}" ]; then
+            echo "${HARMONY_CLT_SHA256}  $RUNNER_TEMP/harmony-clt.pkg" | sha256sum -c -
+          fi
+          mkdir -p "$RUNNER_TEMP/harmony-clt"
+          if ! unzip -q -o "$RUNNER_TEMP/harmony-clt.pkg" -d "$RUNNER_TEMP/harmony-clt" 2>/dev/null; then
+            tar -xf "$RUNNER_TEMP/harmony-clt.pkg" -C "$RUNNER_TEMP/harmony-clt"
+          fi
+          SDK_DIR=$(find "$RUNNER_TEMP/harmony-clt" -maxdepth 5 -type d -name sdk | sort | head -1)
+          if [ -z "${SDK_DIR}" ]; then
+            echo "HarmonyOS SDK directory not found in Command Line Tools archive" >&2
+            find "$RUNNER_TEMP/harmony-clt" -maxdepth 3 >&2
+            exit 1
+          fi
+          CLT_DIR=$(dirname "${SDK_DIR}")
+          {
+            echo "DEVECO_SDK_HOME=${SDK_DIR}"
+            echo "CLT_DIR=${CLT_DIR}"
+          } >> "$GITHUB_ENV"
+          for d in "$CLT_DIR/bin" "$CLT_DIR/tools/node/bin" "$CLT_DIR/tools/hvigor/bin" \
+                   "$CLT_DIR/tools/ohpm/bin" "$CLT_DIR/node/bin" "$CLT_DIR/hvigor/bin" "$CLT_DIR/ohpm/bin"; do
+            if [ -d "$d" ]; then
+              echo "$d" >> "$GITHUB_PATH"
+            fi
+          done
+
+      - name: Build unsigned HAP
+        env:
+          VERSION_NAME_INPUT: ${{ inputs.version_name }}
+        run: |
+          set -euo pipefail
+          cd port/harmonyos
+          if command -v ohpm >/dev/null 2>&1; then
+            ohpm install --all || ohpm install
+          fi
+          HVIGOR_ARGS=(--mode module -p product=default -p module=entry@default -p buildMode=release assembleHap --no-daemon --no-incremental)
+          if command -v hvigorw >/dev/null 2>&1; then
+            hvigorw "${HVIGOR_ARGS[@]}"
+          elif [ -x "${CLT_DIR}/hvigor/bin/hvigorw" ]; then
+            "${CLT_DIR}/hvigor/bin/hvigorw" "${HVIGOR_ARGS[@]}"
+          elif [ -f "${CLT_DIR}/hvigor/bin/hvigorw.js" ]; then
+            node "${CLT_DIR}/hvigor/bin/hvigorw.js" "${HVIGOR_ARGS[@]}"
+          else
+            echo "hvigorw not found in CLT_DIR=${CLT_DIR}" >&2
+            ls -la "${CLT_DIR}" >&2
+            exit 1
+          fi
+          HAP="entry/build/default/outputs/default/entry-default-unsigned.hap"
+          test -s "${HAP}"
+          VERSION_NAME="${VERSION_NAME_INPUT:-$(sed -n 's/.*"versionName"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' AppScope/app.json5 | head -1)}"
+          OUT="$GITHUB_WORKSPACE/dist/ShanxiKoudian_v${VERSION_NAME}_harmony_unsigned.hap"
+          cp "${HAP}" "${OUT}"
+          test -s "${OUT}"
+          echo "HAP_PATH=dist/ShanxiKoudian_v${VERSION_NAME}_harmony_unsigned.hap" >> "$GITHUB_ENV"
+
+      - name: Upload HAP
+        uses: actions/upload-artifact@v4
+        with:
+          name: ShanxiKoudian-harmony
+          path: ${{ env.HAP_PATH }}
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && needs.build-android.result == 'success' && needs.build-windows.result == 'success' && (needs.build-harmony.result == 'success' || needs.build-harmony.result == 'skipped') }}
+    needs: [build-android, build-windows, build-harmony]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release/**/*
+          generate_release_notes: true

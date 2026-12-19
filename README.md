@@ -82,6 +82,18 @@ godot --headless --path . --export-release "Android" "dist/山西扣点麻将.ap
 
 更细的流程、踩坑记录与重新打包命令见 [`docs/mobile_port.md`](docs/mobile_port.md)。
 
+### GitHub Actions 自动打包
+
+仓库已配置 [`.github/workflows/build.yml`](.github/workflows/build.yml)，推送到 `main`、推送 `v*` 标签或手动触发后自动执行：
+
+- `test`：Godot headless 单元测试 + UI 冒烟
+- `build-android`：产出 Android APK（Artifacts 下载）
+- `build-windows`：产出 Windows 单文件 exe 压缩包
+- `build-harmony`：配置 `HARMONY_CLT_URL` 后产出未签名 HAP
+- `release`：推送 `v*` 标签时自动创建 GitHub Release 并挂上安装包
+
+Android APK 默认使用 CI 临时密钥签名（可安装但不能覆盖本地发布版）；把 `koudian.keystore` 的 Base64、别名和密码配置成仓库 Secrets 后会用发布密钥签名。完整说明见 [`docs/ci_build.md`](docs/ci_build.md)。
+
 ## 目录结构
 
 | 路径 | 说明 |
