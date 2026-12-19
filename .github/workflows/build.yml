@@ -76,14 +76,22 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
-
       - name: Install Android SDK packages
         run: |
           set -euo pipefail
-          yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager --install "platforms;android-36" "build-tools;36.1.0" "platform-tools"
+          export ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          export ANDROID_SDK_ROOT="${ANDROID_HOME}"
+          SDKMANAGER=$(command -v sdkmanager || true)
+          if [ -z "${SDKMANAGER}" ]; then
+            SDKMANAGER=$(find "${ANDROID_HOME}/cmdline-tools" -maxdepth 4 -type f -name sdkmanager | sort | tail -1)
+          fi
+          if [ -z "${SDKMANAGER}" ]; then
+            echo "sdkmanager not found under ${ANDROID_HOME}" >&2
+            exit 1
+          fi
+          echo "Using sdkmanager: ${SDKMANAGER}"
+          yes | "${SDKMANAGER}" --licenses >/dev/null || true
+          "${SDKMANAGER}" --install "platforms;android-36" "build-tools;36.1.0" "platform-tools"
 
       - name: Setup Godot and export templates
         run: bash .github/scripts/setup_godot.sh --with-templates
