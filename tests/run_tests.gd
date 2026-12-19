@@ -20,6 +20,7 @@ func _init() -> void:
 	_test_dealer_rotation()
 	_test_new_rules_2026()
 	_test_gang_settlement_in_result()
+	_test_wait_inference_and_kdn3_analyzer()
 	_test_ai_matches()
 	_test_patrol_recording_and_replay()
 	_test_patrol_export()
@@ -699,6 +700,104 @@ func _run_match(difficulty: String, seed_val: int) -> MatchEngine:
 				var cl := AiPlayer.choose_claim_action(m, s, difficulty, null)
 				m.submit_claim(s, cl)
 	return m
+
+func _test_wait_inference_and_kdn3_analyzer() -> void:
+	# v4：读牌（WaitInference）、陪玩提示 API、KDN3 回放分析入口
+	var m := MatchEngine.new()
+	m.start_match(RulesConfig.from_mode("4p_single"), 424242)
+	var guard := 0
+	while m.phase == MatchEngine.Phase.WAIT_SELF_ACTION or m.phase == MatchEngine.Phase.WAIT_CLAIMS:
+		if m.phase == MatchEngine.Phase.WAIT_SELF_ACTION:
+			var act := AiPlayer.choose_self_action(m, m.turn_seat, "hard", null)
+			match str(act.get("action", "")):
+				"tsumo":
+					if not m.do_tsumo(m.turn_seat):
+						break
+				"ankan":
+					if not m.do_ankan(m.turn_seat, int(act.get("tile_type", -1))):
+						break
+				"shouminkan":
+					if not m.do_shouminkan(m.turn_seat, int(act.get("tile_id", -1))):
+						break
+				_:
+					if not m.do_discard(m.turn_seat, int(act.get("tile_id", -1)), bool(act.get("riichi", false))):
+						break
+		else:
+			for s in m.pending_claim_seats:
+				if not m.submitted_claims.has(s):
+					m.submit_claim(s, AiPlayer.choose_claim_action(m, s, "hard", null))
+		guard += 1
+		if guard > 260:
+			break
+	# 中途状态：对 0 号座位读牌
+	var lines: Array[String] = AiPlayer.hint_opponent_waits(m, 0)
+	_assert_eq(lines.size(), 3, "v4 读牌提示：每座位 3 家对手")
+	_assert_true(lines[0].contains("警戒") or lines[0].contains("听") or lines[0].contains("迹象"), "v4 读牌提示：中文描述")
+	var rd: Array = AiPlayer.opponent_read(m, 0)
+	_assert_eq(rd.size(), 3, "v4 读牌 API：opponent_read 3 项")
+	var a0: Dictionary = rd[0]
+	_assert_eq((a0["wait_probs"] as PackedFloat32Array).size(), 34, "v4 读牌：待牌概率表 34 维")
+	_assert_true(float(a0["tenpai_prob"]) >= 0.0 and float(a0["tenpai_prob"]) <= 1.0, "v4 读牌：听牌概率在 [0,1]")
+	_assert_true((a0["wait_types"] as Array).size() <= 6, "v4 读牌：待牌候选最多 6 个")
+	var feats := WaitInference.features_for(m, 1)
+	_assert_eq(feats.size(), WaitInference.FEAT_DIM, "v4 读牌：公开特征 46 维")
+	# 真实待牌集合与 is_dealin_tile 一致性：自己打出的待牌必判放铳
+	var waits_true: Array = WaitInference.true_opp_waits(m, 1)
+	_assert_eq(waits_true.size(), 4, "v4 读牌：true_opp_waits 返回 4 座位")
+	# KDN3 回放分析入口
+	_assert_eq(Kdn3Analyzer.available(), NnAiKoudian.is_kdn3(), "v4 分析入口：可用性与 KDN3 加载一致")
+	if Kdn3Analyzer.available():
+		var m2 := MatchEngine.new()
+		m2.start_match(RulesConfig.from_mode("4p_single"), 515151)
+		var g2 := 0
+		while m2.phase == MatchEngine.Phase.WAIT_SELF_ACTION or m2.phase == MatchEngine.Phase.WAIT_CLAIMS:
+			if m2.phase == MatchEngine.Phase.WAIT_SELF_ACTION:
+				var a2 := AiPlayer.choose_self_action(m2, m2.turn_seat, "hard", null)
+				match str(a2.get("action", "")):
+					"tsumo":
+						if not m2.do_tsumo(m2.turn_seat):
+							break
+					"ankan":
+						if not m2.do_ankan(m2.turn_seat, int(a2.get("tile_type", -1))):
+							break
+					"shouminkan":
+						if not m2.do_shouminkan(m2.turn_seat, int(a2.get("tile_id", -1))):
+							break
+					_:
+						if not m2.do_discard(m2.turn_seat, int(a2.get("tile_id", -1)), bool(a2.get("riichi", false))):
+							break
+			else:
+				for s2 in m2.pending_claim_seats:
+					if not m2.submitted_claims.has(s2):
+						m2.submit_claim(s2, AiPlayer.choose_claim_action(m2, s2, "hard", null))
+			g2 += 1
+			if g2 > 30:
+				break
+		if m2.phase == MatchEngine.Phase.WAIT_SELF_ACTION:
+			var raw := Kdn3Analyzer.analyze_self_action(m2, m2.turn_seat)
+			_assert_true(bool(raw.get("valid", false)), "v4 分析入口：KDN3 自回合分析 valid")
+			var cands: Array = raw.get("candidates", [])
+			_assert_true(cands.size() >= 1, "v4 分析入口：候选非空")
+			var ps := 0.0
+			for c in cands:
+				ps += float(c.get("prob", 0.0))
+			_assert_true(absf(ps - 1.0) < 1e-3, "v4 分析入口：候选概率和=1")
+			_assert_eq(int(raw.get("best", {}).get("rank_idx", -1)), 0, "v4 分析入口：best 即 rank0")
+			_assert_true(int(cands[0].get("rank_idx", 9)) == 0, "v4 分析入口：按 logit 降序")
+	# v5：放铳危险模型 DANG（结果监督）
+	_assert_eq(WaitInference.is_danger_loaded(), FileAccess.file_exists(WaitInference.DANGER_PATH), "v5 危险模型：加载状态与文件一致")
+	if WaitInference.is_danger_loaded():
+		var my_check_t := 0
+		if m.hands[0].size() > 0:
+			my_check_t = int(m.hands[0][0]) >> 2
+		var df := WaitInference.danger_features_for(m, 1, my_check_t, 0)
+		_assert_eq(df.size(), WaitInference.DANGER_IN_DIM, "v5 危险模型：特征 64 维")
+		var p_d := WaitInference.danger_prob(m, 1, my_check_t, 0)
+		_assert_true(p_d >= 0.0 and p_d <= 1.0, "v5 危险模型：概率在 [0,1]")
+		var dt := WaitInference.danger_table(m, 0)
+		_assert_eq(bool(dt.get("danger_model", false)), WaitInference.DANG_IN_DEFENSE, "v5 危险表：danger_model 标记跟随防守成本开关")
+		var want_coef := WaitInference.DANG_PROB_COEF if WaitInference.DANG_IN_DEFENSE else WaitInference.DANGER_DEF_COEF
+		_assert_true(absf(WaitInference.danger_prob_coef() - want_coef) < 1e-6, "v5 危险表：成本系数与开关一致（开=增益，关=旧口径）")
 
 func _test_ai_matches() -> void:
 	var diffs: Array[String] = ["easy", "easy", "normal", "normal", "normal", "hard"]

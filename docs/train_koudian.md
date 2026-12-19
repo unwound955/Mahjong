@@ -105,3 +105,158 @@ cd train; .venv\Scripts\python.exe train_policy.py --data data/koudian_gap.bin -
 # 5) 对局基准
 cd ..; godot --headless --path . --script tools/bench_ai.gd -- --hands=300 --a=master --b=hard
 ```
+## 9. v2：回放分析模型（自回合 136 槽 + 鸣牌 3 槽，KDN2）
+
+> 详细交付报告见 `docs/koudian_v2_report.md`，回放接入口径见 `docs/koudian_v2_replay_contract.md`。本节只记要点与数据，方便查历史。
+
+- **目标**：给回放分析产出「全动作统一评分表」——自回合 136 槽（`discard:t` 0..33、`riichi:t` 34..67、`ankan:t` 68..101、`shouminkan:t` 102..135）+ 鸣牌 3 槽（skip / pon / daiminkan）。对局 master 仍用 v1 34 类权重，接口不动。
+- **特征不变**：`NnFeatures.encode()` 153 维布局原样保留；鸣牌新增 `NnFeatures.encode_claim()` 191 维 = 153 + 被鸣牌牌型 one-hot 34 + 打牌者座位 one-hot 4。
+- **导师分接口**（`AiPlayer.hard_self_action_scores()` / `hard_claim_scores()`，只读，`_hard_turn` / `_hard_claim` 的既有决策未变）：与硬档评分同式；「引擎允许报听但 `_eval_state` 判死听」的牌型，`riichi:t` 封顶到硬档当前最高候选分（`min(discard+1.0, hard_best)`），保证评分表 argmax 恒等于硬档实际动作。
+- **数据**：`tools/collect_training.gd --split=self|claim|both --out=... --out-claim=...`。记录格式：self 1026 B/条（153×f32 + 136×u8 mask + u16 action + f32 value + 136×f16 gap）、claim 778 B/条（191×f32 + 3×u8 mask + u8 action + f32 value + 3×f16 gap）。gap = `clamp(score − 本状态合法槽最高分, -60, 0)`，非法槽 −30；value = `clamp(局末分数变化/4000, -2, 2)`。
+  - 自回合 8 路×1250 局（`--split=both`，种子 `3100000+k*10000000`）→ `koudian_v2_self.bin` 435,495 条（446.8 MB）；其中可报听 22,806、有暗杠选项 1,369、有加杠选项 3,357。
+  - 鸣牌：上述 `both` 得 45,999 条，再 8 路×2500 局 `--split=claim`（种子 `6100000+k*10000000`）得 91,837 条 → 合并 `koudian_v2_claim_all.bin` 137,836 条。
+  - 留出：每个文件取尾部 10%（self 43,549 条 / claim 13,783 条），训练脚本与评估脚本用同一规则。
+- **模型**：主干 153→192→192（ReLU）→ self head 136 + value 1；鸣牌独立小 MLP 191→256→3。KDN2 文件 286,016 B（头 40 B `"KDN2"` + 9×u32 + 12 组 f16 张量）；v1 文件 146,782 B 由同一主干 `W_self` 前 34 行 / `b_self` 前 34 项直接切出（逐张量核对相等）。
+- **训练配方**（`train/train_v2.py`，CPU 12 线程 512 s；`--device dml:1` 也可用，见报告 DirectML 结论）：
+  `--epochs 40 --batch 512 --lr 0.0008 --h1 192 --h2 192 --suit-aug --scheduler cosine --w-discard 1 --w-riichi 0.3 --w-ankan 0.1 --w-shouminkan 0.1 --listwise-weight 1.0 --listwise-temp 2.0 --riichi-sample-boost 4.0 --seed 42`
+  - 教训 1：四组等权（1,1,1,1）时，稀有组的梯度方差压倒 discard，8 epoch 后 discard 仅 56.1% / 11.35 点 → 改 `1 / 0.3 / 0.1 / 0.1` 并加 discard 34 槽的 listwise 辅助交叉熵（教师软分布 `softmax(clamp(gap,-12,0)/2)`）。
+  - 教训 2：可报听局面的 `discard:t` 槽在 discard 组均值里权重只有 ~5%，模型会给它偏高的 logit 导致「报听二态方向」错；给「可报听局面」的 discard 槽损失行加权 4×（`--riichi-sample-boost 4.0`）后方向一致率 82% → 87%。
+- **鸣牌 head**（`train/train_claim.py`）：`--hc 256 --epochs 80 --lr 0.0012 --batch 128 --suit-aug --skip-boost 2.0 --seed 42`，holdout top1 86.1%（hc 128/256/384 与数据 4.1 万→13.8 万、skip 加权 1/2 倍都在 85–86% 平台；90% 门槛未达，报告里给了按 margin 拆分的证据）。
+
+**最终 holdout 指标**（`train/eval_v2.py`）：
+
+| 组 | n | top1 | top3 | 平均评分损失（点） |
+| :--- | ---: | ---: | ---: | ---: |
+| discard | 43,549 | 78.4% | 92.2% | 1.83 |
+| riichi | 2,277 | 91.1% | 99.9% | 0.97 |
+| ankan | 140 | 100% | 100% | 0.00 |
+| shouminkan | 304 | 100% | 100% | 0.00 |
+| 鸣牌 3 槽 | 13,783 | 86.1% | — | 3.72 |
+
+- 报听二态方向一致率 87.2%（2,277 可报听局面，教师最优=报听 2,259，模型最优=报听 1,999）。
+- 注意：ankan 140/140、shouminkan 303/304 样本的合法槽只有 1 个（平凡 100%）；riichi 1,690/2,277 也只有 1 个合法报听槽。
+- 回退保护：对局用的 `assets/ai/mahjong_nn_koudian.bin`（v1 切片）在官方 `eval_regret.py` 上 77.2% / 91.6% / 2.48 点（regret>3 点占比 11.9%），300 局 `bench_ai.gd --a=master --b=hard` 2.458 vs 2.542（master 更好）。
+
+**复现命令汇总（v2）**：
+
+```powershell
+# 1) 自回合 + 鸣牌采样（8 路并行，脚本见 train/logs_v2/run_sample.ps1、run_claim_sample.ps1）
+godot --headless --path . --script tools/collect_training.gd -- --hands=1250 --split=both --out=res://train/data/v2_self_p0.bin --out-claim=res://train/data/v2_claim_p0.bin --difficulty=hard --start_seed=3100000
+godot --headless --path . --script tools/collect_training.gd -- --hands=2500 --split=claim --out-claim=res://train/data/v2c_claim_p0.bin --difficulty=hard --start_seed=6100000
+cd train; .venv\Scripts\python.exe merge_v2.py            # → data/koudian_v2_self.bin、data/koudian_v2_claim.bin
+# 把 data/koudian_v2_claim.bin 与 v2c_claim_p0..7.bin 顺序拼接 → data/koudian_v2_claim_all.bin（137,836 条）
+
+# 2) 自回合 136 槽训练 → v2_run4_full.bin（hc=128 占位，仅 self 部分会被采用）+ v2_run4_v1.bin
+.venv\Scripts\python.exe train_v2.py --data data/koudian_v2_self.bin --epochs 40 --batch 512 --lr 0.0008 --h1 192 --h2 192 --hc 128 --device cpu --suit-aug --scheduler cosine --w-discard 1 --w-riichi 0.3 --w-ankan 0.1 --w-shouminkan 0.1 --listwise-weight 1.0 --listwise-temp 2.0 --riichi-sample-boost 4.0 --eval-every 5 --seed 42 --out-full data/v2_run4_full.bin --out-v1 data/v2_run4_v1.bin
+
+# 3) 鸣牌 head 训练 + 打包部署（替换 KDN2 的鸣牌张量，并重写 v1）
+.venv\Scripts\python.exe train_claim.py --claim-data data/koudian_v2_claim_all.bin --hc 256 --epochs 80 --lr 0.0012 --batch 128 --suit-aug --skip-boost 2.0 --out-npz data/claim_final.npz --pack-self-full data/v2_run4_full.bin --out-full ../assets/ai/mahjong_nn_koudian_full.bin --out-v1 ../assets/ai/mahjong_nn_koudian.bin
+
+# 4) 评估与自检
+.venv\Scripts\python.exe eval_v2.py --full ../assets/ai/mahjong_nn_koudian_full.bin --data data/koudian_v2_self.bin --claim-data data/koudian_v2_claim_all.bin --holdout-frac 0.1
+.venv\Scripts\python.exe eval_regret.py --data data/koudian_gap.bin --model ../assets/ai/mahjong_nn_koudian.bin
+.venv\Scripts\python.exe check_kdn2.py ../assets/ai/mahjong_nn_koudian_full.bin
+cd ..; godot --headless --path . --script tools/verify_v2_pipeline.gd -- --hands=120 --start_seed=910000
+godot --headless --path . --script tools/bench_ai.gd -- --hands=300 --a=master --b=hard --mode=4p_single
+```
+
+## 10. v3（KDN3：态势感知 325 维 + 真实「不报听」+ 陪玩层 + master 全动作 NN 仲裁闭环）
+
+> 详细报告见 `docs/koudian_v3_report.md`。不改变 §9（v2）的 `encode()` 153 维 / `encode_claim()` 191 维 / `hard_self_action_scores` / `hard_claim_scores` 契约；v3 另起 `encode_v3()` 325 维、`encode_claim_v3()` 363 维、`v3_self_action_scores` / `v3_claim_scores`、`hard_v3`（别名 `v3`）档位；`master` 档在 `assets/ai/mahjong_nn_koudian_v3.bin`（KDN3）存在时走 136 槽 + 3 槽 NN 仲裁闭环，缺失时回退旧 KDNN v1 路径。角色 `ai_profile`（dama_bias / riichi_aggression / defense_bias / flush_weight / call_tendency 及可选 temperature / blunder_rate）自 v3 起真正生效（默认权重与 `profile=null` 逐位一致）。
+
+```powershell
+# 1) 采样（8 路并行 hard_v3 教师自对弈，每路 600 局，约 18 分钟）→ train/data/koudian_v3_self_{0..7}.bin / koudian_v3_claim_{0..7}.bin
+pwsh -NoProfile -File train\logs_v3\run_sample_v3.ps1
+
+# 2) 训练 + 导出 KDN3（CPU，约 5 分钟）
+cd train
+.venv\Scripts\python.exe train_v3.py --data data/koudian_v3_self_0.bin,data/koudian_v3_self_1.bin,data/koudian_v3_self_2.bin,data/koudian_v3_self_3.bin,data/koudian_v3_self_4.bin,data/koudian_v3_self_5.bin,data/koudian_v3_self_6.bin,data/koudian_v3_self_7.bin --claim-data data/koudian_v3_claim_0.bin,data/koudian_v3_claim_1.bin,data/koudian_v3_claim_2.bin,data/koudian_v3_claim_3.bin,data/koudian_v3_claim_4.bin,data/koudian_v3_claim_5.bin,data/koudian_v3_claim_6.bin,data/koudian_v3_claim_7.bin --epochs 40 --claim-epochs 60 --batch 512 --claim-batch 256 --lr 0.0008 --h1 192 --h2 192 --hc 256 --device cpu --suit-aug --scheduler cosine --listwise-weight 1.0 --listwise-temp 2.0 --eval-every 5 --out data/v3_run1.bin
+.venv\Scripts\python.exe check_kdn3.py data/v3_run1.bin
+
+# 3) 部署（旧 mahjong_nn_koudian.bin(v1) 与 mahjong_nn_koudian_full.bin(KDN2) 保持不动）
+Copy-Item data\v3_run1.bin ..\assets\ai\mahjong_nn_koudian_v3.bin -Force
+
+# 4) 自检与基准
+cd ..
+godot --headless --path . --script tools/verify_v3_pipeline.gd -- --hands=100 --start_seed=920000
+godot --headless --path . --script tools/bench_nn_speed.gd -- --iters=200
+godot --headless --path . --script tools/bench_ai.gd -- --hands=200 --a=master --b=hard --mode=4p_single --seed=90000
+```
+
+v3 最终权重：`assets/ai/mahjong_nn_koudian_v3.bin`（KDN3，440,128 B，h1=h2=192、hc=256，SHA256 `06195F15E6764DB6DDC9761AE4E913AF8787581656176940A7BD17ABAC586AC0`）。留出指标：discard top1 75.0% / top3 88.7% / regret 3.83；riichi 89.9% / 99.8% / 1.39；ankan 75/75；shouminkan 174/174；报听方向一致率 83.5%；鸣牌 top1 81.0% / regret 5.27。verify_v3_pipeline 100 局全项 0 失配（含 master KDN3 5,568 步 0 越界、陪玩默认权重 5,104 步 no-op）；KDN3 推理 self 4.26ms / claim 3.43ms；tests 431/0；smoke UI OK。
+
+## 11. v4（读牌小模型 TENP + 放铳/不报听/鸣牌加权 + 对手待牌提示 + CI 基准 + 工程收尾）
+
+> 详细报告见 `docs/koudian_v4_report.md`。不改 v2/v3 任何特征或权重契约；`assets/ai/mahjong_nn_koudian_v3.bin` 已替换为 v4 权重（KDN3 440,128 B，SHA256 `8FC632BEFB8D005423B439823DDC96AD82843B45D8CFA0240F4D3BDADF8336E5`，头 reserved 位 f32 报听偏置 δ=−1.0）；新增 `assets/ai/mahjong_tenpai.bin`（TENP 10,586 B，46→64→35）。
+
+```powershell
+# 1) 采样（12 路并行 both/claim，约 19 分钟）→ train/data/koudian_v4_{self,claim}_*.bin / self_*.lbl / tenpai_*.bin
+pwsh -NoProfile -File train\logs_v4\run_sample_v4.ps1
+
+# 2) 读牌模型（约 30 秒）
+cd train
+.\.venv\Scripts\python.exe train_tenpai.py --data "data/koudian_v4_tenpai_*.bin" --epochs 12 --batch 1024 --lr 0.002 --h 64 --suit-aug --out ..\assets\ai\mahjong_tenpai.bin
+
+# 3) KDN3 训练（CPU，约 5 分钟）
+$self = (0..7 | ForEach-Object { "data/koudian_v4_self_$_.bin" }) -join ","
+$lbl  = (0..7 | ForEach-Object { "data/koudian_v4_self_$_.lbl" }) -join ","
+$clm  = (0..11 | ForEach-Object { "data/koudian_v4_claim_$_.bin" }) -join ","
+.\.venv\Scripts\python.exe train_v3.py --data $self --self-labels $lbl --claim-data $clm --epochs 40 --claim-epochs 60 --batch 512 --claim-batch 256 --lr 0.0008 --h1 192 --h2 192 --hc 256 --device cpu --suit-aug --scheduler cosine --listwise-weight 1.0 --listwise-temp 2.0 --dealin-boost 2.0 --dama-boost 1.5 --claim-w-skip 1.4 --claim-w-pon 1.0 --claim-w-daiminkan 1.8 --eval-every 5 --out data/v4_run2.bin
+
+# 4) 报听偏置校准（均衡召回口径）并部署
+.\.venv\Scripts\python.exe calibrate_dama.py --model data\v4_run2.bin --data $self --criterion equal --write
+.\.venv\Scripts\python.exe check_kdn3.py data\v4_run2.bin
+Copy-Item data\v4_run2.bin ..\assets\ai\mahjong_nn_koudian_v3.bin -Force
+```
+
+v4 留出指标（v4_run2）：discard top1 73.0% / top3 87.9% / regret 4.60 / gt3 16.2%（n=21,322，数据集为新种子；不加权对照 73.4%/4.39，v3 旧数据同代码对照 74.9%/3.94 复现 v3）；riichi 89.4% / 1.90；ankan 65/65、shouminkan 169/169；claim n=3,376 top1 81.6% / regret 5.09，召回 skip 58.3% / pon 87.8% / daiminkan 74.8%（原始 49.5/91.6/66.0）；dama δ=−1.0 后两类召回 65.0% / 68.7%。TENP：tenpai acc 98.9%、P 100%、R 92.3%；waits top1 20.0%、pos_p 0.308 vs neg_p 0.187。验收：tests 445/0、smoke UI OK、verify_v3_pipeline `RESULT: OK`（KDN3 5,380 步 0 越界 0 tol_bad）；bench 200 局：master vs hard 2.435/2.565、master vs hard_v3 2.450/2.550、hard_v3 vs hard 2.458/2.543（rank 差 CI 均跨 0，仅 hard_v3 对 hard win% +7.0pp 显著）。**口径修正：旧 bench 把自摸计成放铳，真实点炮率 master 13.5%–15.5% 与 hard 14.8%–15.5% 持平。**
+
+## 12. v5（1000 局基准定论 / 教师多样化与关键点采样 / 放铳危险模型 DANG）
+
+> 详细报告见 `docs/koudian_v5_report.md`。**最终部署：KDN3 仍为 v4 权重（v5 不部署，已回滚）；TENP 升级 v5；DANG 模型与接口上线但防守成本入口默认关闭（`WaitInference.DANG_IN_DEFENSE=false`，系数 `DANG_PROB_COEF=3.0` 仅在开启时生效）。** v2/v3 的 encode/encode_claim/hard_* 契约未改。
+
+- **① 1000 局基准（seed 90000，`train/logs_v5/bench1000_*.log`）**：master(v4) vs hard：rank 2.479:2.521（差 CI [−0.124,+0.037] 跨 0，不显著）；master vs hard_v3：2.458:2.542（CI [−0.161,−0.003] 不跨 0，胜率差 +2.0~+8.3pp，**显著但勉强**）；hard_v3 vs hard：2.480:2.520（不显著）。结论：v4 显著强于 hard_v3，对 hard 只能写“方向领先、未达显著”。
+- **② 教师多样化 + 关键点采样**：`collect_training.gd` 新增 `_make_profiles`（每局每座位约 45% null + 4 类确定性档案）、`_opp_keypoint`（TENP/DANG 关键点重复写）、self 标签位语义（bit0 放铳 / bit1 关键点）、`--out-danger`/`_emit_danger`；`train_v3.py` 读位语义并新增 `--keypoint-boost`（默认 1.25）。踩坑：选动作与算 gap 必须传同一个 `profs[s]`（否则 top1 58.5%），修复后整批重采样。最终数据：self 218,437（放铳 0.82%）、claim 30,345、TENP 978,204、DANG 5,816,733（阳 1.1–1.2%）。
+- **KDN3 v5 结果与决策**：discard top1 53.1% / top3 83.3% / regret 7.84 / gt3 25.5%（v4：73.0 / 87.9 / 4.60 / 16.2）；claim top1 79.7%；dama δ=−1.2（rec_riichi 75.6% / rec_dama 77.6%）。交叉评估（`train/eval_cross.py`）：v4 模型在 v5 留出也只有 50.7%，两模型互为一致率 67–68% → 隐藏风格档案使“同状态→教师动作”成为混合分布，学生输入无风格信息（契约不可改），不适合直接蒸馏；200 局同种子对照 v5 权重亦略差（vs hard_v3 2.555:2.445，vs hard 2.560:2.440）→ **不部署，资产回滚 v4（SHA256 8FC632BE…）**；`train/data/v5_run1.bin` 仅留档。
+- **③ DANG**：`train/train_danger.py`（64→64→1，BCE，pos_weight 6，花色增广），留出 581,673 条：AUC 0.9673、pos_p 0.474 / neg_p 0.0348、@0.5 P 20.6% / R 45.9%；导出 `assets/ai/mahjong_danger.bin`（8,470 B，h=64）。`wait_inference.gd` 新增加载/前向/特征/`danger_prob`/`danger_table` 分支与 `_danger_partial` 优化（单次约 3.5 ms，数值一致）；`ai_player._defense_cost` 系数改 `danger_prob_coef()`。**开启（系数 8 或 3）200 局：hard_v3 放铳率 16.3%→13.0%，master 相对优势被抹平（2.505:2.495 / 2.470:2.530），关闭时 2.435:2.565 与基线同向** → 默认关，待用含 DANG 的教师评分重采样重训后再开。
+- **TENP v5（部署）**：tenpai acc 99.2% / P 100% / R 95.5%；waits top1 18.5%，pos_p 0.340 vs neg_p 0.176；`assets/ai/mahjong_tenpai.bin` 10,586 B（SHA256 前缀 `9C940F5E037E52C7`），旧件 `train/data/tenpai_v4.bin`。
+- **验收**：tests 469/0、smoke `UI SMOKE OK missing=[]`、verify_v3_pipeline（见 `train/logs_v5/verify_v5_final.log`）。
+
+```powershell
+# 复现（详见 docs/koudian_v5_report.md §9）
+pwsh -NoProfile -File train\logs_v5\run_sample_v5.ps1
+cd train
+.\.venv\Scripts\python.exe train_tenpai.py --data "data/koudian_v5_tenpai_*.bin" --epochs 12 --batch 1024 --lr 0.002 --h 64 --suit-aug --out ..\assets\ai\mahjong_tenpai.bin
+.\.venv\Scripts\python.exe train_danger.py --data "data/koudian_v5_danger_*.bin" --epochs 10 --batch 4096 --lr 0.002 --h 64 --pos-weight 6 --suit-aug --out ..\assets\ai\mahjong_danger.bin
+# KDN3 v5（已评估：不部署）命令见 docs/koudian_v5_report.md §9
+```
+
+## 13. v5 自博弈（master 自博弈采样 + 整局结果加权 + 混 30% v4 旧数据重训 + 1000 局门禁）
+
+> 详细报告见 `docs/koudian_v5_selfplay_report.md`。**部署：KDN3 更新为 B 权重（自博弈 + 30% v4 混训，δ=−0.6，SHA256 `3188396B…D466`，440,128 B）；v4 快照保留 `train/data/v5_bc_init.bin` 可回滚。** v2/v3 契约未改，TENP/DANG 未动。
+
+- **① 采样（`train/logs_v5/run_sample_v5.ps1`）**：4 座全 master（部署 v4 KDN3 + δ=−1.0 + 线上 AiPlayer 仲裁，profiles 自动关），12 路 × 350 局 = 4,200 局（种子 `13000000 + k×1e7`，单路 981–1032 s，并行约 17 分钟）。产出 `train/data/koudian_v5sp_self_0..11.bin/.lbl/.out`（182,275 行，放铳 1,513 = 0.83%，关键点 65,307）、`koudian_v5sp_claim_0..11.bin/.out`（18,991 行）。`collect_training.gd` 新增 `--opponents=` / `--profiles=` / `--out-outcome=` / `--out-claim-outcome=`，每条样本 12B sidecar `<I hand_id, B seat, B rank0, B winner, B dealin, f pts>`（rank 同 bench_ai 口径）；样本名次分布 23.4/25.7/25.4/25.5%。
+- **② 训练（`train/train_v3.py` 扩展 + `train/logs_v5/run_train_v5sp.ps1`）**：新增 `--outcome-mode=none|weight|filter|both`、`--rank-weights`（默认 1.5,1.0,0.6,0.3）、`--filter-max-rank`（默认 2，仅筛 train）、`--mix-old-ratio`、`--old-data/--old-self-labels/--old-claim-data`。行权重 = 结果权重 × 放铳 2.0 × 关键点 1.25 × dama 1.5，损失全部按行归一化加权；混旧按权重比例 `scale = r/(1−r)·W_new/W_old`。超参沿用 v4_run2（40/60 epoch、512/256 batch、lr 8e-4、h 192,192,256、cpu、suit-aug、cosine、temp 2.0）。
+  - **A = `train/data/v5sp_A.bin`**（纯自博弈 + weight）：train 164,053 行，w_sum 150,917.9，296 s；δ 校准（equal）−0.5（rec_riichi 68.9 / rec_dama 69.0 / agree 69.0）。
+  - **B = `train/data/v5sp_B.bin`**（A + 30% v4 旧数据）：新 164,053 + 旧 213,252 = 377,305 行（旧行 scale 0.2998，w_sum 新 150,917.9 + 旧 64,679.1）；claim 新 17,098 + 旧 33,809 = 50,907；686 s；δ 校准 −0.6（67.6 / 64.8 / 66.9，bal 66.2）。
+- **③ 离线（`train/eval_v5sp.py`，统一 numpy 口径）**。新自博弈留出 n=18,222：v4 快照 56.3/82.2/6.59（top1/top3/regret），A 58.3/83.8/6.42，B **59.8/85.2/4.64**；claim top1 v4 83.7 / A 79.5 / B 83.6，skip 召回 53.6 / **40.2** / 53.4。v4 旧留出 n=21,322：v4 72.9/87.9/4.61，A 72.8/88.3/4.61，B **75.4/89.4/3.37**；claim top1 81.6 / 77.1 / **84.2**，skip 召回 58.3 / 42.4 / 61.9。→ B 两套留出集全面优于 v4；A 纯自博弈鸣牌 skip 召回退化。
+- **④ 1000 局基准（seed 90000，boot 2000，6 组并行，`train/logs_v5/bench1000_v5sp*.log`；主档=当时部署 v4，`--a_path` 走备用槽加载被测权重，差 = A−B）**：
+  - B vs hard：2.457 : 2.543，CI [−0.163, −0.009] **显著优**（win 26.5 vs 22.6 [+0.8,+6.9]）。
+  - B vs hard_v3：2.441 : 2.559，CI [−0.199, −0.041] **显著优**；放铳 13.3 vs 16.1（[−5.2,−0.5]）显著更低。
+  - B vs v4：2.489 : 2.511，CI [−0.099, +0.055] **跨 0 不显著**（点估计优 0.022；win/dealin/pts 持平）。
+  - v4 vs hard（同口径基线）：2.470 : 2.531，CI [−0.142, +0.017] 跨 0。
+  - A vs hard：2.477 : 2.523，CI [−0.120, +0.032] 跨 0，放铳 15.6 vs 13.8；A vs v4：2.494 : 2.506，CI [−0.094, +0.067] 跨 0。
+- **⑤ 门禁与决策**：B vs hard / hard_v3 显著优，B vs v4 未达显著但无明显变差（离线一致优、对局无指标显著退化）→ 按「或至少不明显变差、如实说明」条款部署 B；**A 不部署**。回滚：`Copy-Item train\data\v5_bc_init.bin assets\ai\mahjong_nn_koudian_v3.bin -Force`。未显著原因：1000 局 rank 差 CI 半宽约 ±0.10，检出 0.02 级差异需万局级样本；整局 rank 行权信用分配粗、自博弈状态分布更难（v4 自身在新留出 top1 仅 56.3%）。
+- **⑥ 验收**：tests 469/0（`tests_v5sp.log`）、smoke `UI SMOKE OK missing=[]`（`smoke_v5sp.log`）、verify_v3_pipeline 100 局 `RESULT: OK`（`verify_v5sp.log`：master KDN3 5,526 步 illegal=0 tol_bad=0，profile-noop mismatch=0）。
+- **工具新增**：`nn_ai_koudian.gd` 备用权重槽（`preload_alt` / `predict_logits_alt` / `predict_claim_logits_alt`）、`ai_player.gd` `master_alt` 档位、`bench_ai.gd --a_path/--b_path`（只读不覆盖部署件）。
+
+```powershell
+# 复现（完整命令见 docs/koudian_v5_selfplay_report.md §9；单组基准模板）
+pwsh -NoProfile -File train\logs_v5\run_sample_v5.ps1
+pwsh -NoProfile -File train\logs_v5\run_train_v5sp.ps1
+pwsh -NoProfile -File train\logs_v5\run_bench1000_v5sp.ps1
+& $godot --headless --path . --script tools/bench_ai.gd -- --hands=1000 --a=master --a_path=res://train/data/v5sp_B.bin --b=hard --mode=4p_single --seed=90000 --boot=2000
+# 部署 / 回滚
+Copy-Item train\data\v5sp_B.bin assets\ai\mahjong_nn_koudian_v3.bin -Force
+# Copy-Item train\data\v5_bc_init.bin assets\ai\mahjong_nn_koudian_v3.bin -Force
+```

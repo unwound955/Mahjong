@@ -26,6 +26,9 @@ static func _init_engine_from_start(rs: Dictionary, step_seed: int) -> Dictionar
 
 	var eng := MatchEngine.new()
 	eng.rules = RulesConfig.from_mode(mode_str)
+	eng.shansi = eng.rules.shansi_rules
+	eng.passed = eng._make_passed()
+	eng.wait_types = [[], [], [], []]
 	eng.rules.aka_dora_enabled = bool(rs.get("aka_dora_enabled", true))
 	eng.rules.kuitan_allowed = bool(rs.get("kuitan_allowed", true))
 	eng.player_count = pcount
@@ -135,6 +138,9 @@ static func _apply_replay_event(eng: MatchEngine, ev: Dictionary, wall_rem: int)
 			if ri:
 				eng.is_riichi[s] = true
 				eng.riichi_discard_index[s] = (eng.discards[s] as Array).size()
+				# 恢复报听听口（报听后的暗杠/加杠需要校验听口不变）
+				var cw := ShanxiRules.counts34_from_ids(h)
+				eng.wait_types[s] = ShanxiRules.tenpai_waits(cw, (eng.melds[s] as Array).size(), eng.shansi)
 				eng.is_double_riichi[s] = eng.first_turn_intact and eng.turns_taken[s] == 0
 				eng.ippatsu_active[s] = true
 			else:
@@ -159,6 +165,15 @@ static func _apply_replay_event(eng: MatchEngine, ev: Dictionary, wall_rem: int)
 					eng.scores[si] = int(sc_arr[si])
 			if ev.has("riichi_sticks"):
 				eng.riichi_sticks = int(ev["riichi_sticks"])
+			if ev.has("passed"):
+				# 山西扣点：过水不胡锁定按牌记录，事件若带 passed 快照则恢复（特征 117..150 依赖它）
+				var ps: Array = ev["passed"]
+				for si in range(mini(ps.size(), eng.passed.size())):
+					var row: Array = ps[si]
+					while (eng.passed[si] as Array).size() < 34:
+						(eng.passed[si] as Array).append(false)
+					for ti in range(mini(row.size(), 34)):
+						eng.passed[si][ti] = bool(row[ti])
 			var all_took := true
 			for si in range(pcount):
 				if eng.turns_taken[si] == 0:
@@ -220,7 +235,7 @@ static func _apply_replay_event(eng: MatchEngine, ev: Dictionary, wall_rem: int)
 				for t in ktiles:
 					(eng.hands[s] as Array).erase(t)
 				(eng.melds[s] as Array).append({"type": "ankan", "tiles": ktiles})
-			elif kkind == "shouminkan" and not ktiles.is_empty():
+			elif (kkind == "shouminkan" or kkind == "kakan") and not ktiles.is_empty():
 				var kt := ktiles[-1]
 				(eng.hands[s] as Array).erase(kt)
 				for m in eng.melds[s]:
@@ -248,6 +263,11 @@ static func _apply_replay_event(eng: MatchEngine, ev: Dictionary, wall_rem: int)
 				var sc_arr: Array = ev["scores"]
 				for si in range(mini(sc_arr.size(), pcount)):
 					eng.scores[si] = int(sc_arr[si])
+	# 山西扣点：杠分（暗杠/加杠/明杠）即时结算，事件里带的 scores 快照需要恢复，否则分数特征与采样时刻不一致
+	if ev.has("scores") and not (etype in ["discard", "tsumo", "ron", "round_draw", "abort"]):
+		var sc_any: Array = ev["scores"]
+		for si in range(mini(sc_any.size(), pcount)):
+			eng.scores[si] = int(sc_any[si])
 	return wall_rem
 
 static func build_engine_at(round_data: Dictionary, step_idx: int) -> MatchEngine:
@@ -377,7 +397,7 @@ func get_decision_steps(seat: int) -> Array[int]:
 				if not bool(acts.get("can_tsumo", false)):
 					if not eng.is_riichi[seat]:
 						out.append(idx)
-					elif not (acts.get("ankan_types", []) as Array).is_empty() or not (acts.get("kita_tiles", []) as Array).is_empty():
+					elif not (acts.get("ankan_types", []) as Array).is_empty() or not (acts.get("kita_tiles", []) as Array).is_empty() or not (acts.get("shouminkan_tiles", []) as Array).is_empty():
 						out.append(idx)
 		# Genuine claim decision: another seat discarded and `seat` had a legal chi/pon/daiminkan option
 		elif ptype == "discard" and pseat != seat:
@@ -465,9 +485,11 @@ func _analyze_exact_step(step_idx: int, seat: int) -> Dictionary:
 		if not actual.is_empty():
 			var eng := build_engine_at(_round_data, step_idx)
 			var acts := eng.get_self_actions(seat)
-			var allow_riichi_choice := (not (acts.get("ankan_types", []) as Array).is_empty()) or (not (acts.get("kita_tiles", []) as Array).is_empty())
+			var allow_riichi_choice := (not (acts.get("ankan_types", []) as Array).is_empty()) or (not (acts.get("kita_tiles", []) as Array).is_empty()) or (not (acts.get("shouminkan_tiles", []) as Array).is_empty())
 			if (not eng.is_riichi[seat] or allow_riichi_choice) and not bool(acts.get("can_tsumo", false)):
-				var raw := NnAi3P.analyze_self_action(eng, seat, acts, "master") if eng.rules.is_sanma() else NnAi4P.analyze_self_action(eng, seat, acts, "master")
+				var raw := Kdn3Analyzer.analyze_self_action(eng, seat)
+				if not bool(raw.get("valid", false)):
+					raw = NnAi3P.analyze_self_action(eng, seat, acts, "master") if eng.rules.is_sanma() else NnAi4P.analyze_self_action(eng, seat, acts, "master")
 				if bool(raw.get("valid", false)):
 					result = _finalize_analysis(raw, actual, step_idx, eng.rules.aka_dora_enabled)
 
@@ -493,7 +515,9 @@ func _analyze_exact_step(step_idx: int, seat: int) -> Dictionary:
 				var has_call := bool(opts.get("can_pon", false)) or bool(opts.get("can_daiminkan", false)) or not (opts.get("chi_combos", []) as Array).is_empty()
 				var did_call := str(actual.get("action", "")) in ["chi", "pon", "daiminkan"]
 				if has_call and ((not bool(opts.get("can_ron", false))) or did_call):
-					var raw := NnAi3P.analyze_claim_action(eng, seat, opts, "master") if eng.rules.is_sanma() else NnAi4P.analyze_claim_action(eng, seat, opts, "master")
+					var raw := Kdn3Analyzer.analyze_claim_action(eng, seat, opts)
+					if not bool(raw.get("valid", false)):
+						raw = NnAi3P.analyze_claim_action(eng, seat, opts, "master") if eng.rules.is_sanma() else NnAi4P.analyze_claim_action(eng, seat, opts, "master")
 					if bool(raw.get("valid", false)):
 						result = _finalize_analysis(raw, actual, step_idx, eng.rules.aka_dora_enabled)
 

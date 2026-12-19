@@ -58,3 +58,9 @@ tools/vendor/
 Thumbs.db
 # 采样日志
 /train/logs*/
+
+# v2 训练中间权重包
+/train/data/*.npz
+# 采样生成的训练标签与整局结果（可由采集脚本重建）
+/train/data/*.lbl
+/train/data/*.out

@@ -1,6 +1,18 @@
-"""山西扣点神经网络训练（DirectML / CPU 通用）
-用法：
-  .venv\\Scripts\\python.exe train_policy.py --data data/koudian_hard.bin --epochs 8 --out ../assets/ai/mahjong_nn_koudian.bin
+"""山西扣点神经网络训练（CPU / DirectML 通用）
+
+基线用法（与 v3 复现完全一致）：
+  .venv\\Scripts\\python.exe train_policy.py --data data/koudian_gap.bin --epochs 20 --batch 512 --lr 0.0008 `
+      --h1 192 --h2 192 --device cpu --out data/koudian_v3.bin
+
+改进向可选参数（默认全部关闭，不传即与基线行为逐字节一致）：
+  --suit-aug                 训练时按万/筒/条三种花色随机置换做对称增广（×6 等价数据量）
+  --loss combo|listwise      在 SmoothL1 回归之外追加 listwise softmax 蒸馏（教师评分差为软目标）
+  --listwise-weight / --listwise-temp / --reg-weight
+  --scheduler cosine         余弦退火学习率
+  --weight-decay              AdamW 权重衰减（默认 0 = Adam）
+  --holdout-tail N           把文件末尾 N 条（按整局连续）留作诚实留出集，不参与训练与选型
+  --eval-every K             每 K 个 epoch 打印官方口径（前 4 万条）与留出集口径指标
+  --ema 0.999                权重 EMA（导出 EMA 权重）
 """
 import argparse, os, struct, time
 from pathlib import Path
@@ -20,6 +32,31 @@ DTYPE = np.dtype([
     ("gap", "<f2", (OUT_DIM,)),
 ])
 assert DTYPE.itemsize == 719, DTYPE.itemsize
+
+# ---- 花色置换对称增广的索引表 ----
+# 特征布局：手牌 0..33 / 可见 34..67 / 副露 68..101 / 过胡 117..150（各含 3 个 9 张数牌块 + 7 张字牌）
+# 输出 0..33 同构。三种数牌花色（万/筒/条）在朔州规则下完全等价（算点只看点数、番型不分花色），可任意置换。
+_TILE_BLOCK_BASES = [0, 34, 68, 117]
+_TILE_BASES_OUT = [0]
+
+
+def _suit_perms():
+    out = []
+    for perm in ((0, 1, 2), (0, 2, 1), (1, 0, 2), (1, 2, 0), (2, 0, 1), (2, 1, 0)):
+        m34 = list(range(34))
+        m34[27:34] = list(range(27, 34))
+        for new_s, old_s in enumerate(perm):
+            for r in range(9):
+                m34[new_s * 9 + r] = old_s * 9 + r
+        m153 = list(range(FEAT_DIM))
+        for b in _TILE_BLOCK_BASES:
+            for t in range(34):
+                m153[b + t] = b + m34[t]
+        out.append((m153, m34))
+    return out
+
+
+SUIT_PERMS = _suit_perms()
 
 
 def load_data(path):
@@ -68,6 +105,42 @@ def export_bin(model, path):
     print(f"exported {path} ({os.path.getsize(path)} bytes)")
 
 
+@torch.no_grad()
+def eval_metrics(model, x, mask, gap, device, batch=4096):
+    """与 eval_regret.py 同口径：opt_hit / top3 / regret 均值 / regret>3 占比"""
+    model.eval()
+    n = x.shape[0]
+    hit = 0
+    top3 = 0
+    regret_sum = 0.0
+    regret_list = []
+    for i in range(0, n, batch):
+        xb = x[i:i + batch].to(device)
+        logits, _ = model(xb)
+        logits = logits.cpu()
+        mb = mask[i:i + batch]
+        gb = gap[i:i + batch]
+        legal = mb > 0.5
+        pred = torch.where(legal, logits, torch.full_like(logits, -1e9))
+        pick = pred.argmax(1)
+        chosen = gb.gather(1, pick[:, None]).squeeze(1)
+        best = torch.where(legal, gb, torch.full_like(gb, -1e9)).max(1).values
+        hit += int(torch.isclose(chosen, best).sum())
+        k = min(3, pred.shape[1])
+        idx3 = pred.topk(k, dim=1).indices
+        top3 += int((gb.gather(1, idx3) == best[:, None]).any(dim=1).sum())
+        reg = (best - chosen)
+        regret_list.append(reg.numpy())
+        regret_sum += float(reg.sum())
+    reg = np.concatenate(regret_list)
+    return {
+        "opt_hit": 100.0 * hit / n,
+        "top3": 100.0 * top3 / n,
+        "regret": regret_sum / n,
+        "gt3": 100.0 * float((reg > 3).mean()),
+    }
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", default="data/koudian_hard.bin")
@@ -83,8 +156,22 @@ def main():
     ap.add_argument("--out", default="../assets/ai/mahjong_nn_koudian.bin")
     ap.add_argument("--max-samples", type=int, default=0)
     ap.add_argument("--seed", type=int, default=42)
+    # ---- 改进向可选参数（默认关闭，保持基线复现）----
+    ap.add_argument("--suit-aug", action="store_true")
+    ap.add_argument("--loss", choices=["smooth_l1", "combo", "listwise"], default="smooth_l1")
+    ap.add_argument("--reg-weight", type=float, default=1.0)
+    ap.add_argument("--listwise-weight", type=float, default=1.0)
+    ap.add_argument("--listwise-temp", type=float, default=2.0)
+    ap.add_argument("--scheduler", choices=["none", "cosine"], default="none")
+    ap.add_argument("--weight-decay", type=float, default=0.0)
+    ap.add_argument("--holdout-tail", type=int, default=0)
+    ap.add_argument("--eval-every", type=int, default=0)
+    ap.add_argument("--ema", type=float, default=0.0)
+    ap.add_argument("--threads", type=int, default=0)
     args = ap.parse_args()
 
+    if args.threads > 0:
+        torch.set_num_threads(args.threads)
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
     x, mask, y, v, gap = load_data(args.data)
@@ -103,14 +190,59 @@ def main():
     else:
         device = torch.device(dev_name)
 
-    perm = torch.randperm(n, generator=torch.Generator().manual_seed(args.seed))
-    val_n = max(1, n // 20)
+    # 官方口径评估集（前 4 万条，与 eval_regret.py 默认一致）与诚实留出集（文件末尾 holdout_tail 条，按整局连续）
+    official_n = min(40000, n)
+    official_slice = (x[:official_n], mask[:official_n], gap[:official_n])
+    holdout_slice = None
+    if args.holdout_tail > 0:
+        ho = min(args.holdout_tail, n - 1)
+        holdout_slice = (x[n - ho:], mask[n - ho:], gap[n - ho:])
+        pool_n = n - ho
+    else:
+        pool_n = n
+
+    perm = torch.randperm(pool_n, generator=torch.Generator().manual_seed(args.seed))
+    val_n = max(1, pool_n // 20)
     val_idx, tr_idx = perm[:val_n], perm[val_n:]
-    model = PolicyNet(args.h1, args.h2).to(device)
-    opt = torch.optim.Adam(model.parameters(), lr=args.lr)
+    model = PolicyNet(args.h1, args.h2)
+    ema_model = None
+    if args.ema > 0.0:
+        import copy
+        ema_model = copy.deepcopy(model)
+    model = model.to(device)
+    if args.weight_decay > 0.0:
+        opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    else:
+        opt = torch.optim.Adam(model.parameters(), lr=args.lr)
+    sched = None
+    if args.scheduler == "cosine":
+        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.epochs, eta_min=args.lr * 0.02)
+
+    perm_x = [torch.tensor(p[0], dtype=torch.long) for p in SUIT_PERMS]
+    perm_out = [torch.tensor(p[1], dtype=torch.long) for p in SUIT_PERMS]
 
     def to_dev(a):
         return a.to(device)
+
+    def batch_loss(xb, mb, vb, gb):
+        logits, val = model(xb)
+        legal = mb > 0.5
+        target = torch.clamp(gb, min=-args.gap_clip) / args.gap_scale
+        diff = torch.where(legal, logits - target, torch.zeros_like(logits))
+        reg = F.smooth_l1_loss(diff, torch.zeros_like(diff), reduction="none")
+        reg_loss = (reg * legal).sum() / legal.sum().clamp_min(1.0)
+        val_loss = F.mse_loss(val, vb)
+        loss = args.reg_weight * reg_loss if args.loss != "listwise" else torch.zeros((), device=logits.device)
+        if args.loss in ("combo", "listwise"):
+            # listwise：教师评分差 -> 合法动作上的软分布 softmax(gap/τ)，让学生 logits 的 log_softmax 去拟合
+            t = torch.where(legal, torch.clamp(gb, min=-args.gap_clip) / args.listwise_temp, torch.full_like(gb, -1e9))
+            p = torch.softmax(t, dim=1)
+            logp = torch.log_softmax(torch.where(legal, logits, torch.full_like(logits, -1e9)), dim=1)
+            logp = torch.where(legal, logp, torch.zeros_like(logp))
+            lw = -(p * logp).sum(dim=1).mean()
+            loss = loss + args.listwise_weight * lw
+        loss = loss + args.value_weight * val_loss
+        return loss, reg_loss, val_loss
 
     t0 = time.time()
     for ep in range(1, args.epochs + 1):
@@ -120,21 +252,39 @@ def main():
         steps = 0
         for i in range(0, len(order), args.batch):
             b = order[i:i + args.batch]
-            xb, mb, yb, vb, gb = to_dev(x[b]), to_dev(mask[b]), to_dev(y[b]), to_dev(v[b]), to_dev(gap[b])
-            logits, val = model(xb)
-            # 只回归"手里有的牌型"的教师评分差，非法牌型用 mask 排除
-            legal = mb > 0.5
-            target = torch.clamp(gb, min=-args.gap_clip) / args.gap_scale
-            diff = torch.where(legal, logits - target, torch.zeros_like(logits))
-            reg = F.smooth_l1_loss(diff, torch.zeros_like(diff), reduction="none")
-            reg_loss = (reg * legal).sum() / legal.sum().clamp_min(1.0)
-            val_loss = F.mse_loss(val, vb)
-            loss = reg_loss + args.value_weight * val_loss
-            opt.zero_grad()
-            loss.backward()
-            opt.step()
+            xb, mb, yb, vb, gb = x[b], mask[b], y[b], v[b], gap[b]
+            if args.suit_aug:
+                # 每个样本独立随机取 6 种花色置换之一（按组批量置换，6 种全做一遍最省事）
+                loss_acc = 0.0
+                for px, po in zip(perm_x, perm_out):
+                    xa = to_dev(xb[:, px])
+                    ma = to_dev(mb[:, po])
+                    ga = to_dev(gb[:, po])
+                    vba = to_dev(vb)
+                    l, _, _ = batch_loss(xa, ma, vba, ga)
+                    loss_acc = loss_acc + l
+                loss = loss_acc / float(len(perm_x))
+                opt.zero_grad()
+                loss.backward()
+                opt.step()
+                if ema_model is not None:
+                    with torch.no_grad():
+                        for pe, p in zip(ema_model.parameters(), model.parameters()):
+                            pe.mul_(args.ema).add_(p.detach().cpu() * (1.0 - args.ema))
+            else:
+                xb, mb, yb, vb, gb = to_dev(xb), to_dev(mb), to_dev(yb), to_dev(vb), to_dev(gb)
+                loss, _, _ = batch_loss(xb, mb, vb, gb)
+                opt.zero_grad()
+                loss.backward()
+                opt.step()
+                if ema_model is not None:
+                    with torch.no_grad():
+                        for pe, p in zip(ema_model.parameters(), model.parameters()):
+                            pe.mul_(args.ema).add_(p.detach().cpu() * (1.0 - args.ema))
             tot_loss += float(loss.detach().cpu())
             steps += 1
+        if sched is not None:
+            sched.step()
         # 验证
         model.eval()
         with torch.no_grad():
@@ -147,20 +297,29 @@ def main():
                 xb, mb, gb = to_dev(x[b]), to_dev(mask[b]), to_dev(gap[b])
                 logits, _ = model(xb)
                 leg = mb > 0.5
-                # 教师最优牌型 = 评分差最大者
                 tgt_best = torch.where(leg, gb, torch.full_like(gb, -1e4)).argmax(dim=1)
                 pred = torch.where(leg, logits, torch.full_like(logits, -1e9))
                 pred_best = pred.argmax(dim=1)
                 correct += int((pred_best.cpu() == tgt_best.cpu()).sum())
-                # top-3 命中：教师最优牌型是否落在网络前三
                 k = min(3, pred.shape[1])
                 idx3 = pred.topk(k, dim=1).indices
                 top3 += int((idx3 == tgt_best.unsqueeze(1)).any(dim=1).sum())
                 reg_err += float((torch.abs(pred - torch.clamp(gb, min=-args.gap_clip) / args.gap_scale) * leg).sum().cpu())
                 tot += b.numel()
             denom = max(1.0, float(torch.clamp(mask[val_idx], 0, 1).sum()))
-            print(f"epoch {ep}/{args.epochs} loss={tot_loss/max(1,steps):.4f} top1={correct/max(1,tot):.4f} top3={top3/max(1,tot):.4f} mae={reg_err/denom:.3f} elapsed={time.time()-t0:.1f}s", flush=True)
-    export_bin(model, args.out)
+            msg = f"epoch {ep}/{args.epochs} loss={tot_loss/max(1,steps):.4f} top1={correct/max(1,tot):.4f} top3={top3/max(1,tot):.4f} mae={reg_err/denom:.3f} elapsed={time.time()-t0:.1f}s"
+            if args.eval_every and (ep % args.eval_every == 0 or ep == args.epochs):
+                mo = eval_metrics(model, *official_slice, device)
+                msg += f" | official opt_hit={mo['opt_hit']:.1f}% top3={mo['top3']:.1f}% regret={mo['regret']:.2f} gt3={mo['gt3']:.1f}%"
+                if holdout_slice is not None:
+                    mh = eval_metrics(model, *holdout_slice, device)
+                    msg += f" | holdout opt_hit={mh['opt_hit']:.1f}% top3={mh['top3']:.1f}% regret={mh['regret']:.2f} gt3={mh['gt3']:.1f}%"
+            print(msg, flush=True)
+    if ema_model is not None:
+        print("using EMA weights for export")
+        export_bin(ema_model, args.out)
+    else:
+        export_bin(model, args.out)
 
 
 if __name__ == "__main__":

@@ -539,6 +539,7 @@ func do_discard(seat: int, tile_id: int, declare_tenpai: bool = false) -> bool:
 		"event": "discard", "seat": seat, "tile": tile_id,
 		"riichi": declared, "tsumogiri": was_tsumogiri,
 		"scores": scores.duplicate(),
+		"passed": passed.duplicate(true),
 	})
 	if recorder != null:
 		recorder.on_discard(seat, tile_id, was_tsumogiri)
@@ -1054,6 +1055,9 @@ func _execute_open_meld(seat: int, from_seat: int, called_tid: int, mtype: Strin
 		total_kans += 1
 		kan_owners[seat] = int(kan_owners.get(seat, 0)) + 1
 		_pay_gang(seat, t, false, from_seat)
+		# 明杠杠分在写日志后结算：把日志里的 scores 快照更新为结算后的值，保证回放重建分数一致
+		if not replay_log.is_empty():
+			(replay_log[replay_log.size() - 1] as Dictionary)["scores"] = scores.duplicate()
 		_draw_for_turn(seat, true)
 	else:
 		phase = Phase.WAIT_SELF_ACTION
