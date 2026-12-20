@@ -1155,3 +1155,68 @@ func get_final_standings() -> Array[Dictionary]:
 		return a["seat"] < b["seat"]
 	)
 	return arr
+## ============================================================
+## P2b：状态快照 / 回滚（用于搜索前瞻；不影响正常对局流程）
+## 保存全部会在一局内变化的字段（深拷贝），restore 后引擎与快照时刻逐字段一致（含 rng、replay_log）。
+## ============================================================
+func snapshot() -> Dictionary:
+	return {
+		"rng_state": int(rng.state),
+		"scores": scores.duplicate(),
+		"round_wind": round_wind, "round_index": round_index, "dealer_seat": dealer_seat,
+		"honba": honba, "riichi_sticks": riichi_sticks, "hand_index": hand_index,
+		"phase": int(phase),
+		"wall": wall.duplicate(), "dead_wall": dead_wall.duplicate(),
+		"dora_count": dora_count, "total_kans": total_kans, "kan_owners": kan_owners.duplicate(true),
+		"hands": hands.duplicate(true), "melds": melds.duplicate(true), "discards": discards.duplicate(true),
+		"kitas": kitas.duplicate(true),
+		"is_riichi": is_riichi.duplicate(), "is_double_riichi": is_double_riichi.duplicate(),
+		"ippatsu_active": ippatsu_active.duplicate(), "temp_furiten": temp_furiten.duplicate(),
+		"riichi_furiten": riichi_furiten.duplicate(), "riichi_discard_index": riichi_discard_index.duplicate(),
+		"turn_seat": turn_seat, "drawn_tile_id": drawn_tile_id,
+		"drawn_rinshan_ankan": drawn_rinshan_ankan, "drawn_rinshan_minkan": drawn_rinshan_minkan,
+		"last_discard_tile_id": last_discard_tile_id, "last_discard_seat": last_discard_seat,
+		"rinshan_pending": rinshan_pending, "first_turn_intact": first_turn_intact,
+		"turns_taken": turns_taken.duplicate(), "forbidden_discard_types": forbidden_discard_types.duplicate(),
+		"passed": passed.duplicate(true), "wait_types": wait_types.duplicate(true),
+		"tenpai_turn": tenpai_turn.duplicate(), "_pending_gang": _pending_gang.duplicate(),
+		"pending_claim_seats": pending_claim_seats.duplicate(), "submitted_claims": submitted_claims.duplicate(true),
+		"chankan_mode": chankan_mode, "chankan_is_kita": chankan_is_kita,
+		"chankan_tile_id": chankan_tile_id, "chankan_seat": chankan_seat,
+		"last_round_result": last_round_result.duplicate(true),
+		"replay_log": replay_log.duplicate(true),
+		"hand_deltas": hand_deltas.duplicate(), "gang_deltas": gang_deltas.duplicate(),
+	}
+
+func restore(snap: Dictionary) -> void:
+	rng.state = int(snap["rng_state"])
+	scores.assign(snap["scores"])
+	round_wind = int(snap["round_wind"]); round_index = int(snap["round_index"]); dealer_seat = int(snap["dealer_seat"])
+	honba = int(snap["honba"]); riichi_sticks = int(snap["riichi_sticks"]); hand_index = int(snap["hand_index"])
+	phase = int(snap["phase"]) as Phase
+	wall.clear(); wall.assign(snap["wall"])
+	dead_wall.clear(); dead_wall.assign(snap["dead_wall"])
+	dora_count = int(snap["dora_count"]); total_kans = int(snap["total_kans"]); kan_owners = (snap["kan_owners"] as Dictionary).duplicate(true)
+	hands = (snap["hands"] as Array).duplicate(true)
+	melds = (snap["melds"] as Array).duplicate(true)
+	discards = (snap["discards"] as Array).duplicate(true)
+	kitas = (snap["kitas"] as Array).duplicate(true)
+	is_riichi.assign(snap["is_riichi"]); is_double_riichi.assign(snap["is_double_riichi"])
+	ippatsu_active.assign(snap["ippatsu_active"]); temp_furiten.assign(snap["temp_furiten"])
+	riichi_furiten.assign(snap["riichi_furiten"]); riichi_discard_index.assign(snap["riichi_discard_index"])
+	turn_seat = int(snap["turn_seat"]); drawn_tile_id = int(snap["drawn_tile_id"])
+	drawn_rinshan_ankan = bool(snap["drawn_rinshan_ankan"]); drawn_rinshan_minkan = bool(snap["drawn_rinshan_minkan"])
+	last_discard_tile_id = int(snap["last_discard_tile_id"]); last_discard_seat = int(snap["last_discard_seat"])
+	rinshan_pending = bool(snap["rinshan_pending"]); first_turn_intact = bool(snap["first_turn_intact"])
+	turns_taken.assign(snap["turns_taken"])
+	forbidden_discard_types.clear(); forbidden_discard_types.assign(snap["forbidden_discard_types"])
+	passed = (snap["passed"] as Array).duplicate(true)
+	wait_types = (snap["wait_types"] as Array).duplicate(true)
+	tenpai_turn.assign(snap["tenpai_turn"]); _pending_gang.assign(snap["_pending_gang"])
+	pending_claim_seats.clear(); pending_claim_seats.assign(snap["pending_claim_seats"])
+	submitted_claims = (snap["submitted_claims"] as Dictionary).duplicate(true)
+	chankan_mode = bool(snap["chankan_mode"]); chankan_is_kita = bool(snap["chankan_is_kita"])
+	chankan_tile_id = int(snap["chankan_tile_id"]); chankan_seat = int(snap["chankan_seat"])
+	last_round_result = (snap["last_round_result"] as Dictionary).duplicate(true)
+	replay_log = (snap["replay_log"] as Array).duplicate(true)
+	hand_deltas.assign(snap["hand_deltas"]); gang_deltas.assign(snap["gang_deltas"])

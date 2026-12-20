@@ -23,6 +23,214 @@ const HARD_TUNE := {
 }
 const SHANTEN_PENALTY := 1000.0
 
+# ============================================================
+# v6 教师增强（hard_v3b）：只作用于 difficulty="hard_v3b"（不影响 hard_v3/master 旧路径）
+# 参数可用环境变量 MAHJONG_V3B 覆盖（逗号分隔 key=value）做消融：
+#   dang_all=1    已报听对手也用 DANG 放铳概率接管软威胁（统一口径）
+#   coef=3.0      DANG 概率 → 防守成本增益
+#   rankutil=1    顺位效用：领先更保守/落后更激进（0.45 斜率替代 0.35）
+#   defscale=0    覆盖 defenseScale（0=不覆盖）
+#   haz=0         覆盖 hazRonHus（0=不覆盖）
+# ============================================================
+static var _v3b_active: bool = false
+static var _v3b_cfg_cache: Dictionary = {}
+static var _v3b_cfg_loaded: bool = false
+# P2a 轻量重排（仅 difficulty="master_p2a" 激活；bench 配对对照用）：
+#   NN logits 取 top-K（MAHJONG_P2A，默认 3）且在 logit 间隔 P2A_MARGIN 内、v3 评分在 NN_ADOPT_TOL 内的候选，
+#   再按 v3 教师评分（含 DANG 风险/顺位）取最高。K=1 退化为原 argmax。
+static var _p2a_active: bool = false
+static var _p2a_k_cache: int = -1
+# P2b 价值前瞻搜索（仅 difficulty="master_search" 激活；bench 配对对照用）：
+#   NN top-K（MAHJONG_SEARCH_K 默认 3，间隔 P2A_MARGIN 内、规则容差内）候选逐个在引擎快照上执行，
+#   用对手策略（MAHJONG_SEARCH_POL 默认 hard_v3）推进到己方下一次自回合或本局结束，用价值头 NnValue 评估；
+#   最终排序分 = 价值效用 + BETA * (logit - 最高 logit)。价值头未加载时退化为 master。
+const P2A_MARGIN := 2.0
+static var _search_active: bool = false
+static var _search_k_cache: int = -1
+static var _search_beta_cache: float = NAN
+static var _search_pol_cache: String = ""
+static var search_calls: int = 0
+static var search_candidates: int = 0
+const NnValueRes = preload("res://src/core/nn_value.gd")
+# P5-B 动作级 Q 头档位（difficulty="master_q"，仅实验/bench 用；master 原路径零改动）：
+#   NN top-K（MAHJONG_Q_K 默认 3，间隔 P2A_MARGIN、规则容差 NN_ADOPT_TOL 同 P2a）候选内按
+#   logit + ETA * A(s, slot) 排序，A 来自 QADV 动作级优势头（assets/ai/mahjong_qadv.bin）；未加载退化 master。
+const NnQRes = preload("res://src/core/nn_q.gd")
+static var _q_active: bool = false
+static var _q_eta_cache: float = NAN
+static var _q_k_cache: int = -1
+
+static func _q_eta() -> float:
+	if is_nan(_q_eta_cache):
+		var s := OS.get_environment("MAHJONG_Q_ETA").strip_edges()
+		_q_eta_cache = float(s) if s != "" else 2.0
+	return _q_eta_cache
+
+static func _q_topk() -> int:
+	if _q_k_cache >= 0:
+		return _q_k_cache
+	var s := OS.get_environment("MAHJONG_Q_K").strip_edges()
+	_q_k_cache = clampi(int(s), 2, 6) if s != "" else 3
+	return _q_k_cache
+
+static func _p2a_topk() -> int:
+	if not _p2a_active:
+		return 1
+	if _p2a_k_cache >= 0:
+		return _p2a_k_cache
+	var s := OS.get_environment("MAHJONG_P2A").strip_edges().to_lower()
+	_p2a_k_cache = 3
+	if s != "" and s != "on" and s != "off":
+		_p2a_k_cache = clampi(int(s), 1, 6)
+	elif s == "off":
+		_p2a_k_cache = 1
+	return _p2a_k_cache
+
+static func _search_topk() -> int:
+	if _search_k_cache >= 0:
+		return _search_k_cache
+	var s := OS.get_environment("MAHJONG_SEARCH_K").strip_edges()
+	_search_k_cache = clampi(int(s), 2, 6) if s != "" else 3
+	return _search_k_cache
+
+static func _search_beta() -> float:
+	if is_nan(_search_beta_cache):
+		var s := OS.get_environment("MAHJONG_SEARCH_BETA").strip_edges()
+		_search_beta_cache = float(s) if s != "" else 0.12
+	return _search_beta_cache
+
+static func _search_rollout_pol() -> String:
+	if _search_pol_cache == "":
+		var s := OS.get_environment("MAHJONG_SEARCH_POL").strip_edges().to_lower()
+		_search_pol_cache = s if s != "" else "hard_v3"
+	return _search_pol_cache
+
+## 终局效用：按当前分数排名的名次效用（与价值头 u=[1,0.25,-0.25,-1] 同口径）
+static func _terminal_utility(m: MatchEngine, seat: int) -> float:
+	var sc: Array = m.scores
+	var better := 0
+	for i in range(sc.size()):
+		if i != seat and int(sc[i]) > int(sc[seat]):
+			better += 1
+	var u := [1.0, 0.25, -0.25, -1.0]
+	return float(u[clampi(better, 0, 3)])
+
+## 模拟推进到己方下一次自回合或本局结束。返回 "me" / "over" / "stuck" / "cap"
+static func _sim_forward_until_my_turn(m: MatchEngine, me: int, max_steps: int = 160) -> String:
+	var pol := _search_rollout_pol()
+	for _st in range(max_steps):
+		if m.phase == MatchEngine.Phase.ROUND_OVER or m.phase == MatchEngine.Phase.MATCH_OVER:
+			return "over"
+		if m.phase == MatchEngine.Phase.WAIT_SELF_ACTION:
+			var s := m.turn_seat
+			if s == me:
+				return "me"
+			var act := choose_self_action(m, s, pol, null)
+			var done := false
+			match str(act.get("action", "")):
+				"tsumo":
+					done = m.do_tsumo(s)
+				"ankan":
+					done = m.do_ankan(s, int(act.get("tile_type", -1)))
+				"shouminkan":
+					done = m.do_shouminkan(s, int(act.get("tile_id", -1)))
+				_:
+					done = m.do_discard(s, int(act.get("tile_id", -1)), bool(act.get("riichi", false)))
+			if not done:
+				return "stuck"
+		elif m.phase == MatchEngine.Phase.WAIT_CLAIMS:
+			var pending: Array = m.pending_claim_seats.duplicate()
+			pending.sort_custom(func(a, b) -> bool: return m.get_claim_priority(int(a)) > m.get_claim_priority(int(b)))
+			for sv in pending:
+				var s2 := int(sv)
+				if m.submitted_claims.has(s2):
+					continue
+				var dec := choose_claim_action(m, s2, pol, null)
+				m.submit_claim(s2, dec)
+				if m.phase == MatchEngine.Phase.ROUND_OVER or m.phase == MatchEngine.Phase.MATCH_OVER:
+					break
+		else:
+			return "stuck"
+	return "cap"
+
+## 候选动作前瞻价值（不修改 engine 实况：快照 → 执行 → 推进 → 评估 → 回滚）
+static func _lookahead_value(engine: MatchEngine, seat: int, slot: Dictionary) -> float:
+	var snap := engine.snapshot()
+	var action := str(slot.get("action", ""))
+	var ok := false
+	if action == "discard" or action == "riichi":
+		var tid := int(slot.get("tile_id", -1))
+		if tid < 0:
+			for h in engine.hands[seat]:
+				if (int(h) >> 2) == int(slot.get("tile_type", -1)):
+					tid = int(h)
+					break
+		if tid >= 0:
+			ok = engine.do_discard(seat, tid, action == "riichi")
+	elif action == "ankan":
+		ok = engine.do_ankan(seat, int(slot.get("tile_type", -1)))
+	elif action == "shouminkan":
+		var tid2 := int(slot.get("tile_id", -1))
+		if tid2 < 0:
+			for h in engine.hands[seat]:
+				if (int(h) >> 2) == int(slot.get("tile_type", -1)):
+					tid2 = int(h)
+					break
+		if tid2 >= 0:
+			ok = engine.do_shouminkan(seat, tid2)
+	var v := NAN
+	if ok:
+		var res := _sim_forward_until_my_turn(engine, seat)
+		if res == "over":
+			v = _terminal_utility(engine, seat)
+		elif res == "me":
+			var feats := NnFeatures.encode_v3(engine, seat)
+			v = NnValueRes.expected_utility(feats)
+	engine.restore(snap)
+	return v
+
+static func _v3b_cfg() -> Dictionary:
+	if _v3b_cfg_loaded:
+		return _v3b_cfg_cache
+	_v3b_cfg_loaded = true
+	var c := {"dang_all": 1, "coef": 3.0, "rankutil": 1, "defscale": 0.0, "haz": 0.0}
+	var s := OS.get_environment("MAHJONG_V3B").strip_edges()
+	if s != "" and s != "default":
+		for tok in s.split(",", false):
+			var kv := str(tok).strip_edges().split("=", true, 1)
+			if kv.size() == 2:
+				c[kv[0]] = float(kv[1])
+	_v3b_cfg_cache = c
+	return c
+
+static func v3b_reset_cfg() -> void:
+	_v3b_cfg_loaded = false
+	_v3b_cfg_cache = {}
+
+static func _v3b_tunes() -> Dictionary:
+	# 教师档位参数覆盖（仅在 hard_v3b 激活时生效）
+	var t := {"defScale": 0.0, "hazRonHus": 0.0}
+	if _v3b_active:
+		var c := _v3b_cfg()
+		t["defScale"] = float(c.get("defscale", 0.0))
+		t["hazRonHus"] = float(c.get("haz", 0.0))
+	return t
+
+## 采样器用：以 hard_v3b（v6 教师增强）口径计算 v3 教师评分表
+static func v3b_self_action_scores(engine, seat: int, prof) -> Array:
+	var prev_b := _v3b_active
+	_v3b_active = true
+	var r: Array = v3_self_action_scores(engine, seat, prof)
+	_v3b_active = prev_b
+	return r
+
+static func v3b_claim_scores(engine, seat: int, opts: Dictionary, prof) -> Dictionary:
+	var prev_b := _v3b_active
+	_v3b_active = true
+	var r: Dictionary = v3_claim_scores(engine, seat, opts, prof)
+	_v3b_active = prev_b
+	return r
+
 static func _level(difficulty: String) -> String:
 	var d := difficulty.to_lower()
 	if d == "easy":
@@ -53,9 +261,33 @@ static func choose_self_action(engine: MatchEngine, seat: int, difficulty: Strin
 			return _slot_to_public(_master_turn_slot(engine, seat, prof, true), engine, seat)
 		dl = "master"
 	# v3 档位：v3 教师直接贪心（不报听 / 读牌软威胁 / 顺位防守）
+	if dl == "hard_v3b":
+		var prev_b := _v3b_active
+		_v3b_active = true
+		var slot_b := _v3_greedy_slot(engine, seat, prof)
+		_v3b_active = prev_b
+		return _slot_to_public(slot_b, engine, seat)
 	if dl == "hard_v3" or dl == "v3":
 		return _slot_to_public(_v3_greedy_slot(engine, seat, prof), engine, seat)
 	# master：KDN3（v3 特征）在场时走全动作 NN 仲裁闭环（自回合 136 槽 + 鸣牌 3 槽）
+	if dl == "master_p2a" and NnAiKoudian.is_kdn3():
+		var prev_p := _p2a_active
+		_p2a_active = true
+		var slot_p := _master_turn_slot(engine, seat, prof)
+		_p2a_active = prev_p
+		return _slot_to_public(slot_p, engine, seat)
+	if dl == "master_search" and NnAiKoudian.is_kdn3():
+		var prev_s := _search_active
+		_search_active = NnValueRes.is_loaded()
+		var slot_s := _master_turn_slot(engine, seat, prof)
+		_search_active = prev_s
+		return _slot_to_public(slot_s, engine, seat)
+	if dl == "master_q" and NnAiKoudian.is_kdn3():
+		var prev_q := _q_active
+		_q_active = NnQRes.is_loaded()
+		var slot_qq := _master_turn_slot(engine, seat, prof)
+		_q_active = prev_q
+		return _slot_to_public(slot_qq, engine, seat)
 	if dl == "master" and NnAiKoudian.is_kdn3():
 		return _slot_to_public(_master_turn_slot(engine, seat, prof), engine, seat)
 	var lvl := _level(difficulty)
@@ -97,13 +329,25 @@ static func choose_claim_action(engine: MatchEngine, seat: int, difficulty: Stri
 	var opts := engine.get_claim_options(seat)
 	if not bool(opts.get("has_any", false)):
 		return {"type": "skip"}
+	if dl == "hard_v3b":
+		var prev_b := _v3b_active
+		_v3b_active = true
+		var r_b := _v3_greedy_claim(engine, seat, opts, prof)
+		_v3b_active = prev_b
+		return r_b
 	if dl == "hard_v3" or dl == "v3":
 		return _v3_greedy_claim(engine, seat, opts, prof)
 	if dl == "master_alt":
 		if NnAiKoudian.is_alt_kdn3():
 			return _master_claim_v3(engine, seat, opts, prof, true)
 		dl = "master"
-	if dl == "master" and NnAiKoudian.is_kdn3():
+	if dl == "master_p2a" and NnAiKoudian.is_kdn3():
+		var prev_p2 := _p2a_active
+		_p2a_active = true
+		var r_p2 := _master_claim_v3(engine, seat, opts, prof)
+		_p2a_active = prev_p2
+		return r_p2
+	if (dl == "master" or dl == "master_search" or dl == "master_q") and NnAiKoudian.is_kdn3():
 		return _master_claim_v3(engine, seat, opts, prof)
 	var lvl := _level(difficulty)
 	if lvl == "hard":
@@ -614,6 +858,8 @@ static func _build_ctx(engine: MatchEngine, p: int, melds: Array, prof = null, v
 	if bool(rules.get("baoPai", true)):
 		ron_mult = float(o_t * 1 + (3 - o_t) * 3) / 3.0
 	var def_scale := float(HARD_TUNE["defenseScale"])
+	if _v3b_active and float(_v3b_cfg().get("defscale", 0.0)) > 0.0:
+		def_scale = float(_v3b_cfg()["defscale"])
 	var flush_add := 0.0
 	if prof != null and typeof(prof) == TYPE_DICTIONARY and not (prof as Dictionary).is_empty():
 		var db := clampf(float((prof as Dictionary).get("defense_bias", 0.5)), 0.0, 1.0)
@@ -628,18 +874,27 @@ static func _build_ctx(engine: MatchEngine, p: int, melds: Array, prof = null, v
 	}
 	if v3:
 		# 读牌：学习模型（WaitInference，缺模型回退启发式）给出每个对手的听牌概率与 34 牌型待牌危险度
-		var dtbl := WaitInference.danger_table(engine, p)
+		var bcfg := _v3b_cfg() if _v3b_active else {}
+		var infer_riichi_b := _v3b_active and float(bcfg.get("dang_all", 1)) > 0
+		var dtbl := WaitInference.danger_table(engine, p, infer_riichi_b)
 		var dtp: Array = dtbl.get("tenpai", [])
 		for q in range(4):
 			if q != p:
 				opp_prob[q] = float(dtp[q]) if q < dtp.size() else _opp_tenpai_prob(engine, q)
 		var sit := _score_situation(engine, p)
+		if _v3b_active and float(bcfg.get("rankutil", 1)) > 0:
+			# 顺位效用：领先更保守、落后更激进（斜率由 0.35 提到 0.45，按领先归一化 −1..1）
+			sit["defMult"] = 1.0 + 0.45 * float(sit["leadNorm"])
 		def_scale *= float(sit["defMult"])
 		ctx["defScale"] = def_scale
 		ctx["oppTenpaiProb"] = opp_prob
 		ctx["waitDanger"] = dtbl.get("waits", [])
 		ctx["dangerLearned"] = bool(dtbl.get("learned", false))
 		ctx["sit"] = sit
+		if _v3b_active:
+			ctx["dangCoef"] = maxf(0.01, float(bcfg.get("coef", 3.0)))
+			ctx["dangAll"] = infer_riichi_b
+			ctx["v3bHaz"] = float(_v3b_tunes()["hazRonHus"])
 	return ctx
 
 ## 读牌：估计对手 q 当前已听牌的软概率 0..1（v4：优先走 WaitInference 学习模型；缺模型回退启发式）
@@ -929,22 +1184,39 @@ static func _defense_cost(t: int, ctx: Dictionary, will_be_tenpai: bool) -> floa
 	var def_sc: float = float(ctx.get("defScale", HARD_TUNE["defenseScale"]))
 	var v3_def: bool = bool(ctx.get("v3", false))
 	var wd: Array = ctx.get("waitDanger", []) if v3_def else []
+	var haz: float = float(HARD_TUNE["hazRonHus"])
+	if ctx.has("v3bHaz") and float(ctx["v3bHaz"]) > 0.0:
+		haz = float(ctx["v3bHaz"])
+	var coef: float = WaitInference.danger_prob_coef()
+	if ctx.has("dangCoef"):
+		coef = float(ctx["dangCoef"])
+	var danger_all: bool = bool(ctx.get("dangAll", false))
+	var min_ron: int = int(rules.get("minRonPoint", 6))
 	for q in range(4):
 		if q == p:
 			continue
-		if bool(ctx["oppTenpai"][q]):
-			var hz := _hazard_vs_opp(engine, q, t, ctx)
-			if hz > 0.0:
-				cost += hz * float(HARD_TUNE["hazRonHus"]) * mult * def_sc
-			continue
-		# v4：未报听对手按学习/启发式待牌概率给软威胁（已报听仍走上面的精确危险度）
-		if v3_def and q < wd.size() and wd[q] != null:
-			if ShanxiRules.tile_point(t) >= int(rules.get("minRonPoint", 6)):
+		if danger_all and q < wd.size() and wd[q] != null:
+			# v6 教师增强：所有对手（含已报听）统一走 DANG/读牌概率表
+			if ShanxiRules.tile_point(t) >= min_ron:
 				var arr: PackedFloat32Array = wd[q]
 				if t >= 0 and t < arr.size():
 					var dp := float(arr[t])
 					if dp > 0.0:
-						cost += dp * float(HARD_TUNE["hazRonHus"]) * mult * def_sc * WaitInference.danger_prob_coef()
+						cost += dp * haz * mult * def_sc * coef
+			continue
+		if bool(ctx["oppTenpai"][q]):
+			var hz := _hazard_vs_opp(engine, q, t, ctx)
+			if hz > 0.0:
+				cost += hz * haz * mult * def_sc
+			continue
+		# v4：未报听对手按学习/启发式待牌概率给软威胁（已报听仍走上面的精确危险度）
+		if v3_def and q < wd.size() and wd[q] != null:
+			if ShanxiRules.tile_point(t) >= min_ron:
+				var arr2: PackedFloat32Array = wd[q]
+				if t >= 0 and t < arr2.size():
+					var dp2 := float(arr2[t])
+					if dp2 > 0.0:
+						cost += dp2 * haz * mult * def_sc * coef
 	return cost
 
 static func _hard_turn(engine: MatchEngine, p: int, prof = null) -> Dictionary:
@@ -1403,20 +1675,75 @@ static func _master_turn_slot(engine: MatchEngine, seat: int, prof, alt: bool = 
 	if logits.size() == SELF_SLOT_COUNT:
 		# ② 不报听校准：训练脚本在留出集上扫出的报听组 logit 偏置（写入 KDN3 头保留字段；规则/旧文件为 0）
 		var dama_bias := NnAiKoudian.alt_dama_logit_bias() if alt else NnAiKoudian.dama_logit_bias()
-		var nn_slot := -1
-		var nn_v := -INF
+		var cands: Array = []
 		for k in range(SELF_SLOT_COUNT):
 			if int(mask[k]) <= 0:
 				continue
 			var lg := float(logits[k])
 			if k >= SLOT_RIICHI_BASE and k < SLOT_ANKAN_BASE:
 				lg += dama_bias
-			if lg > nn_v:
-				nn_v = lg
-				nn_slot = k
-		if nn_slot >= 0 and by_slot.has(nn_slot):
-			if best_sc - float((by_slot[nn_slot] as Dictionary)["score"]) <= NN_ADOPT_TOL:
-				pick = nn_slot
+			cands.append([lg, k])
+		cands.sort_custom(func(a, b): return float(a[0]) > float(b[0]))
+		if not cands.is_empty():
+			var p2k := _p2a_topk() if _p2a_active else (_q_topk() if _q_active else (_search_topk() if _search_active else 1))
+			if p2k > 1:
+				# P2a/P2b/P5 候选池：NN top-K（间隔 P2A_MARGIN 内、规则容差内）
+				var top_lg := float(cands[0][0])
+				var pool: Array = []
+				for c in cands:
+					if pool.size() >= p2k:
+						break
+					if float(c[0]) < top_lg - P2A_MARGIN:
+						break
+					var kk := int(c[1])
+					if by_slot.has(kk) and best_sc - float((by_slot[kk] as Dictionary)["score"]) <= NN_ADOPT_TOL:
+						pool.append(c)
+				if not pool.is_empty():
+					var q_adv := NnQRes.advantage(feats) if (_q_active and pool.size() > 1) else PackedFloat32Array()
+					if q_adv.size() == SELF_SLOT_COUNT:
+						# P5-B：动作级优势头重排（logit + ETA * A(s,slot)）
+						var eta := _q_eta()
+						var bq := int(pool[0][1])
+						var bvq := -INF
+						for cq in pool:
+							var kq := int(cq[1])
+							var scq := float(cq[0]) + eta * float(q_adv[kq])
+							if scq > bvq:
+								bvq = scq
+								bq = kq
+						pick = bq
+					elif _search_active and pool.size() > 1:
+						# P2b：逐个候选快照前瞻 → 价值头效用 + BETA * logit 差，取最大
+						var beta := _search_beta()
+						search_calls += 1
+						var bp := int(pool[0][1])
+						var bv := -INF
+						for c2 in pool:
+							var kk2 := int(c2[1])
+							search_candidates += 1
+							var v := _lookahead_value(engine, seat, by_slot[kk2])
+							if is_nan(v):
+								continue
+							var combo := v + beta * (float(c2[0]) - top_lg)
+							if combo > bv:
+								bv = combo
+								bp = kk2
+						pick = bp
+					else:
+						# P2a：按 v3 教师评分重排取最高
+						var bp2 := int(pool[0][1])
+						var bs := -INF
+						for c3 in pool:
+							var kk3 := int(c3[1])
+							var sc2 := float((by_slot[kk3] as Dictionary)["score"])
+							if sc2 > bs:
+								bs = sc2
+								bp2 = kk3
+						pick = bp2
+			else:
+				var nn_slot := int(cands[0][1])
+				if by_slot.has(nn_slot) and best_sc - float((by_slot[nn_slot] as Dictionary)["score"]) <= NN_ADOPT_TOL:
+					pick = nn_slot
 	# 陪玩层：dama_bias / riichi_aggression（在 v3 槽位上按风格比较报听 vs 不报听分支）
 	if prof != null:
 		pick = _profile_slot_pick(slots, by_slot, pick, prof)
@@ -1469,14 +1796,34 @@ static func _master_claim_v3(engine: MatchEngine, seat: int, opts: Dictionary, p
 	var cfeats := NnFeatures.encode_claim_v3(engine, seat)
 	var logits := NnAiKoudian.predict_claim_logits_alt(cfeats, mask) if alt else NnAiKoudian.predict_claim_logits(cfeats, mask)
 	if logits.size() == CLAIM_SLOT_COUNT:
-		var np := -1
-		var nv := -INF
+		var cc: Array = []
 		for k in range(CLAIM_SLOT_COUNT):
-			if int(mask[k]) > 0 and logits[k] > nv:
-				nv = logits[k]
-				np = k
-		if np >= 0 and best_sc - float(scores[np]) <= NN_ADOPT_TOL:
-			pick = np
+			if int(mask[k]) > 0:
+				cc.append([float(logits[k]), k])
+		cc.sort_custom(func(a, b): return float(a[0]) > float(b[0]))
+		if not cc.is_empty():
+			var p2kc := _p2a_topk()
+			var np := -1
+			if p2kc > 1:
+				var top_c := float(cc[0][0])
+				var poolc: Array = []
+				for c in cc:
+					if poolc.size() >= p2kc or float(c[0]) < top_c - P2A_MARGIN:
+						break
+					var kc := int(c[1])
+					if bool(legal[kc]) and best_sc - float(scores[kc]) <= NN_ADOPT_TOL:
+						poolc.append(kc)
+				if not poolc.is_empty():
+					np = int(poolc[0])
+					var bs2 := -INF
+					for kc in poolc:
+						if float(scores[kc]) > bs2:
+							bs2 = float(scores[kc])
+							np = int(kc)
+			else:
+				np = int(cc[0][1])
+			if np >= 0 and best_sc - float(scores[np]) <= NN_ADOPT_TOL:
+				pick = np
 	if prof != null:
 		var sp := _profile_sample_claim(scores, legal, pick, prof)
 		if sp >= 0:

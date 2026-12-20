@@ -287,6 +287,7 @@ def main():
     ap.add_argument("--outcome-mode", choices=["none", "weight", "filter", "both"], default="none",
                     help="整局结果用法：weight=按名次加权；filter=只保留 rank<=filter-max-rank 的局；both=先筛再加权")
     ap.add_argument("--outcome-files", default="", help="自回合结果 sidecar（12B/条，与 --data 一一对应同序，逗号分隔）")
+    ap.add_argument("--rl-weights-files", default="", help="P3 离线 RL 行权重 .npy（与 --data 一一对应同序），乘到新数据行权重上")
     ap.add_argument("--claim-outcome-files", default="", help="鸣牌结果 sidecar（12B/条，与 --claim-data 一一对应同序）")
     ap.add_argument("--rank-weights", default="1.5,1.0,0.6,0.3", help="rank 1..4 的样本权重（outcome-mode=weight/both）")
     ap.add_argument("--filter-max-rank", type=int, default=2, help="filter/both 保留的名次上限（1..4，按 1 起始名次）")
@@ -331,6 +332,10 @@ def main():
     mode = args.outcome_mode
     tr_parts, ho_parts, lbl_parts = [], [], []
     out_tr_parts = []
+    rlw_parts = []
+    rlw_paths = [p for p in args.rl_weights_files.split(",") if p.strip()]
+    if rlw_paths and len(rlw_paths) != len(self_paths):
+        raise SystemExit(f"--rl-weights-files 数量 ({len(rlw_paths)}) 与 --data ({len(self_paths)}) 不一致")
     tot_n = 0
     for pi, p in enumerate(self_paths):
         r = np.fromfile(p, dtype=SELF_DTYPE)
@@ -339,6 +344,16 @@ def main():
         tr, ho = split_holdout(r, args.holdout_frac)
         tr_parts.append(tr)
         ho_parts.append(ho)
+        if rlw_paths:
+            rw = np.load(rlw_paths[pi]).astype(np.float32)
+            n_tr = tr.shape[0]
+            if rw.shape[0] == r.shape[0]:
+                rw_tr = rw[:n_tr]
+            elif rw.shape[0] == n_tr:
+                rw_tr = rw
+            else:
+                raise SystemExit(f"rl weight size mismatch {rlw_paths[pi]}: {rw.shape[0]} not in ({r.shape[0]},{n_tr})")
+            rlw_parts.append(rw_tr)
         if label_paths:
             lb = np.fromfile(label_paths[pi], dtype=np.uint8)
             assert lb.shape[0] == r.shape[0], f"label size mismatch {label_paths[pi]}: {lb.shape[0]} != {r.shape[0]}"
@@ -384,6 +399,13 @@ def main():
 
     # ---- v4 样本权重（新数据）----
     w_tr = build_self_weights(gap_tr, mask_tr, lbl_tr, "new")
+    # ---- P3 离线 RL 权重（AWAC 优势加权）----
+    if rlw_parts:
+        rw_all = np.concatenate(rlw_parts) if len(rlw_parts) > 1 else rlw_parts[0]
+        assert rw_all.shape[0] == w_tr.shape[0]
+        rw_t = torch.from_numpy(np.ascontiguousarray(rw_all))
+        w_tr = w_tr * rw_t
+        print(f"rl-weights: shards={len(rlw_parts)} mean={float(rw_t.mean()):.3f} min={float(rw_t.min()):.3f} max={float(rw_t.max()):.3f}")
     # ---- v5 整局结果：filter / weight（留出集不筛不加权，保持评估口径可比）----
     if out_tr is not None and mode in ("filter", "both"):
         rk = out_tr["rank"].astype(np.int64)

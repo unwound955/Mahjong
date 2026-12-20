@@ -64,3 +64,6 @@ Thumbs.db
 # 采样生成的训练标签与整局结果（可由采集脚本重建）
 /train/data/*.lbl
 /train/data/*.out
+# 离线 RL 权重与快照（可由训练脚本重建，不入库）
+/train/data/*.npy
+/train/data/**/*.bin

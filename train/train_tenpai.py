@@ -183,11 +183,13 @@ def main():
                 w_h = wh[ten][:, :34]
                 pred_idx = pw_h.argmax(1, keepdim=True)
                 top1 = float(w_h.gather(1, pred_idx).mean())  # 预测首选落在真实待牌集合内的比例
+                top3_idx = pw_h.topk(min(3, pw_h.shape[1]), dim=1).indices
+                top3 = float(w_h.gather(1, top3_idx).max(dim=1).values.mean())
                 pos_p = float((pw_h * w_h).sum() / w_h.sum().clamp_min(1.0))
                 neg_p = float((pw_h * (1 - w_h)).sum() / (1 - w_h).sum().clamp_min(1.0))
             else:
-                top1 = pos_p = neg_p = 0.0
-        print(f"epoch {ep}/{args.epochs} loss={tot / max(1, steps):.4f} elapsed={time.time() - t0:.1f}s | holdout tenpai acc={100.0 * tp_acc:.1f}% P={100.0 * tp_prec:.1f}% R={100.0 * tp_rec:.1f}% | waits top1={100.0 * top1:.1f}% pos_p={pos_p:.3f} neg_p={neg_p:.3f}", flush=True)
+                top1 = top3 = pos_p = neg_p = 0.0
+        print(f"epoch {ep}/{args.epochs} loss={tot / max(1, steps):.4f} elapsed={time.time() - t0:.1f}s | holdout tenpai acc={100.0 * tp_acc:.1f}% P={100.0 * tp_prec:.1f}% R={100.0 * tp_rec:.1f}% | waits top1={100.0 * top1:.1f}% top3={100.0 * top3:.1f}% pos_p={pos_p:.3f} neg_p={neg_p:.3f}", flush=True)
 
     export_tenp(model, args.out)
     t = read_tenp_numpy(args.out)

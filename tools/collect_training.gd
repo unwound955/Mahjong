@@ -38,6 +38,7 @@ const DANGER_DIM := 64
 const DANGER_BYTES := DANGER_DIM * 4 + 1
 const DANG_CAND_CAP := 6
 var _v3 := false
+var _use_v3b := false
 var _f_label: FileAccess = null
 var _f_tenpai: FileAccess = null
 var _f_danger: FileAccess = null
@@ -110,6 +111,11 @@ func _run() -> void:
 	for tok in opps:
 		if str(tok).to_lower().begins_with("master"):
 			use_profiles = false
+		if str(tok).to_lower() == "hard_v3b":
+			_use_v3b = true
+	# P4 ExIt：教师与行动者解耦 —— 行动者按 --opponents（如 master 自博弈），样本标签用增强教师（--teacher=v3b）
+	if str(args.get("teacher", "")).strip_edges().to_lower() == "v3b":
+		_use_v3b = true
 	if str(args.get("profiles", "")) != "":
 		use_profiles = str(args["profiles"]) != "0"
 	var f_self: FileAccess = null
@@ -455,7 +461,7 @@ func _run_hand(seed_val: int, opps: Array, profs: Array, hand_id: int, do_self: 
 					if act_slot < 0:
 						st["bad_slot"] = int(st["bad_slot"]) + 1
 					else:
-						var slots: Array = AiPlayer.v3_self_action_scores(m, s, profs[s]) if _v3 else AiPlayer.hard_self_action_scores(m, s)
+						var slots: Array = (AiPlayer.v3b_self_action_scores(m, s, profs[s]) if _use_v3b else AiPlayer.v3_self_action_scores(m, s, profs[s])) if _v3 else AiPlayer.hard_self_action_scores(m, s)
 						var mask := PackedByteArray()
 						mask.resize(SELF_SLOTS)
 						mask.fill(0)
@@ -607,7 +613,7 @@ func _run_hand(seed_val: int, opps: Array, profs: Array, hand_id: int, do_self: 
 								actual_slot = 0
 						if actual_slot < 0:
 							continue
-						var hs: Dictionary = AiPlayer.v3_claim_scores(m, s, opts, profs[s]) if _v3 else AiPlayer.hard_claim_scores(m, s, opts)
+						var hs: Dictionary = (AiPlayer.v3b_claim_scores(m, s, opts, profs[s]) if _use_v3b else AiPlayer.v3_claim_scores(m, s, opts, profs[s])) if _v3 else AiPlayer.hard_claim_scores(m, s, opts)
 						var sc_arr: Array = hs["scores"]
 						var lg_arr: Array = hs["legal"]
 						var mask := PackedByteArray()

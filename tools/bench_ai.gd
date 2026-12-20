@@ -11,7 +11,7 @@ func _initialize() -> void:
 	call_deferred("_run")
 
 func _parse_args() -> Dictionary:
-	var out := {"hands": 200, "a": "master", "b": "hard", "mode": "4p_single", "seed": 90000, "boot": 2000, "a_path": "", "b_path": ""}
+	var out := {"hands": 200, "a": "master", "b": "hard", "mode": "4p_single", "seed": 90000, "boot": 2000, "a_path": "", "b_path": "", "paired": "0", "dump": ""}
 	for a in OS.get_cmdline_user_args():
 		if a.begins_with("--"):
 			var kv := a.substr(2).split("=", true, 1)
@@ -59,50 +59,65 @@ func _run() -> void:
 	}
 	# 按局记录（bootstrap 用）
 	var rec := {"a_rank": [], "b_rank": [], "a_win": [], "b_win": [], "a_deal": [], "b_deal": [], "a_pts": [], "b_pts": []}
+	# 配对模式（--paired=1）：同一 seed 的一手牌打两遍（A 坐 0/2 与 A 坐 1/3 各一遍），
+	# 按「手牌对」先平均再进 bootstrap，可消掉大部分发牌运气方差（--hands 仍指手牌对数量，实际对局数 ×2）。
+	var paired := int(str(args.get("paired", "0"))) == 1
 	var t0 := Time.get_ticks_msec()
 	for i in range(hands):
-		var a_seats: Array = [0, 2] if i % 2 == 0 else [1, 3]
-		var r := _play_hand(seed0 + i * 7919, mode, eff_a, eff_b, a_seats)
-		var b_seats: Array = _other_seats(a_seats)
+		var layouts: Array = [0, 1] if paired else [i % 2]
+		var ng := float(layouts.size())
+		var acc := {
+			"a": {"rank": 0.0, "win": 0.0, "deal": 0.0, "pts": 0.0},
+			"b": {"rank": 0.0, "win": 0.0, "deal": 0.0, "pts": 0.0},
+		}
+		for lay in layouts:
+			var a_seats: Array = [0, 2] if int(lay) % 2 == 0 else [1, 3]
+			var r := _play_hand(seed0 + i * 7919, mode, eff_a, eff_b, a_seats)
+			var b_seats: Array = _other_seats(a_seats)
+			for side in ["a", "b"]:
+				var seats: Array = a_seats if side == "a" else b_seats
+				var s2: Dictionary = st[side]
+				s2["n"] += seats.size()
+				var pts_sum := float(r["scores"][seats[0]]) + float(r["scores"][seats[1]])
+				s2["pts"] += pts_sum
+				var rank_sum := 0.0
+				var win_n := 0
+				var deal_n := 0
+				for s in seats:
+					rank_sum += float(r["rank"][s])
+					s2["rank"] += float(r["rank"][s])
+					if int(r["winner"]) == int(s):
+						s2["win"] += 1
+						win_n += 1
+					if int(r["loser"]) == int(s):
+						s2["deal"] += 1
+						deal_n += 1
+					var ev: Dictionary = r["events"][s]
+					s2["riichi"] += int(ev["riichi"])
+					s2["calls"] += int(ev["calls"])
+					s2["ankan"] += int(ev["ankan"])
+					s2["kakan"] += int(ev["kakan"])
+				if int(r["winner"]) < 0:
+					s2["draw"] += seats.size()
+				acc[side]["rank"] += rank_sum / 2.0
+				acc[side]["pts"] += pts_sum / 2.0
+				acc[side]["win"] += win_n / 2.0
+				acc[side]["deal"] += deal_n / 2.0
 		for side in ["a", "b"]:
-			var seats: Array = a_seats if side == "a" else b_seats
-			var s2: Dictionary = st[side]
-			s2["n"] += seats.size()
-			var pts_sum := float(r["scores"][seats[0]]) + float(r["scores"][seats[1]])
-			s2["pts"] += pts_sum
-			var rank_sum := 0.0
-			var win_n := 0
-			var deal_n := 0
-			for s in seats:
-				rank_sum += float(r["rank"][s])
-				s2["rank"] += float(r["rank"][s])
-				if int(r["winner"]) == int(s):
-					s2["win"] += 1
-					win_n += 1
-				if int(r["loser"]) == int(s):
-					s2["deal"] += 1
-					deal_n += 1
-				var ev: Dictionary = r["events"][s]
-				s2["riichi"] += int(ev["riichi"])
-				s2["calls"] += int(ev["calls"])
-				s2["ankan"] += int(ev["ankan"])
-				s2["kakan"] += int(ev["kakan"])
-			if int(r["winner"]) < 0:
-				s2["draw"] += seats.size()
-			rec[side + "_rank"].append(rank_sum / 2.0)
-			rec[side + "_pts"].append(pts_sum / 2.0)
-			rec[side + "_win"].append(win_n / 2.0)
-			rec[side + "_deal"].append(deal_n / 2.0)
+			rec[side + "_rank"].append(float(acc[side]["rank"]) / ng)
+			rec[side + "_pts"].append(float(acc[side]["pts"]) / ng)
+			rec[side + "_win"].append(float(acc[side]["win"]) / ng)
+			rec[side + "_deal"].append(float(acc[side]["deal"]) / ng)
 		if (i + 1) % 50 == 0:
-			print("hands %d/%d  elapsed=%.1fs  A(rank=%.3f)  B(rank=%.3f)" % [
-				i + 1, hands, (Time.get_ticks_msec() - t0) / 1000.0,
+			print("hands %d/%d paired=%d  elapsed=%.1fs  A(rank=%.3f)  B(rank=%.3f)" % [
+				i + 1, hands, 1 if paired else 0, (Time.get_ticks_msec() - t0) / 1000.0,
 				float(st["a"]["rank"]) / maxf(1.0, float(st["a"]["n"])),
 				float(st["b"]["rank"]) / maxf(1.0, float(st["b"]["n"])),
 			])
 
 	var label_a := diff_a + ("[alt]" if eff_a == "master_alt" else "")
 	var label_b := diff_b + ("[alt]" if eff_b == "master_alt" else "")
-	print("=== RESULT %s vs %s (%s, %d hands) ===" % [label_a, label_b, mode, hands])
+	print("=== RESULT %s vs %s (%s, %d %s) ===" % [label_a, label_b, mode, hands, "paired-deals/%d games" % (hands * 2 if paired else hands) if paired else "hands"])
 	for side in ["a", "b"]:
 		var s3: Dictionary = st[side]
 		var n := maxf(1.0, float(s3["n"]))
@@ -115,6 +130,23 @@ func _run() -> void:
 		print("  detail(%s): riichi/seat-hand=%.3f calls/seat-hand=%.3f ankan=%.3f kakan=%.3f" % [
 			side, float(s3["riichi"]) / n, float(s3["calls"]) / n, float(s3["ankan"]) / n, float(s3["kakan"]) / n,
 		])
+	if diff_a == "master_search" or diff_b == "master_search":
+		print("value_loaded=%s search_k=%d beta=%.3f pol=%s" % [str(load("res://src/core/nn_value.gd").is_loaded()), AiPlayer._search_topk(), AiPlayer._search_beta(), AiPlayer._search_rollout_pol()])
+	if (diff_a == "master_search" or diff_b == "master_search") and int(AiPlayer.search_calls) > 0:
+		print("search_stats: calls=%d candidates=%d" % [AiPlayer.search_calls, AiPlayer.search_candidates])
+	var dump_path := str(args.get("dump", ""))
+	if dump_path != "":
+		var df := FileAccess.open(dump_path, FileAccess.WRITE)
+		if df != null:
+			for k in range(rec["a_rank"].size()):
+				df.store_line("%.6f %.6f %.6f %.6f %.6f %.6f %.4f %.4f" % [
+					float(rec["a_rank"][k]), float(rec["b_rank"][k]),
+					float(rec["a_win"][k]), float(rec["b_win"][k]),
+					float(rec["a_deal"][k]), float(rec["b_deal"][k]),
+					float(rec["a_pts"][k]), float(rec["b_pts"][k]),
+				])
+			df.close()
+			print("dumped per-deal records: %s (%d deals)" % [dump_path, rec["a_rank"].size()])
 	if boot > 0 and hands > 0:
 		var rng := RandomNumberGenerator.new()
 		rng.seed = 20261219

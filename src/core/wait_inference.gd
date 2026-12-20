@@ -25,11 +25,9 @@ const DANGER_EXTRA := 18
 ## DANG 输出是真实概率量级（远小于 TENP 的 sigmoid 待牌概率），防守成本乘该增益对齐旧口径量级
 ## （系数扫描：8.0 时均值为旧 TENP 软威胁的 2.4 倍，master 对 hard_v3 掉到 2.505:2.495；3.0 时均值约 0.9 倍）
 const DANG_PROB_COEF := 3.0
-## v5：DANG 是否接入防守成本软威胁项（danger_table 走 DANG 分支）。
-## 默认 false：200 局基准显示开启后同样走 v3 评分表的 hard_v3 受益最大（放铳率 16.3%→13.0%），
-## 而 master 的 KDN3 仲裁是在「无 DANG 的教师评分」上蒸馏的、未适配，整体相对优势反而收窄；
-## 置 true 即启用（模型加载、danger_prob/danger_features_for 离线接口与 UI 危险提示不受此开关影响）。
-const DANG_IN_DEFENSE := false
+## v6：DANG 接入防守成本软威胁项（danger_table 走 DANG 分支），教师评分与线上 master 同口径。
+## v5 时默认 false 的原因：开启后教师评分未含 DANG 而 master 已含 → 蒸馏失配；v6 改为教师也用 DANG 重新采样/训练。
+const DANG_IN_DEFENSE := true
 
 static var _d_attempted: bool = false
 static var _d_loaded: bool = false
@@ -572,9 +570,11 @@ static func wait_probs(engine: MatchEngine, q: int, perspective: int = -1) -> Pa
 	return heuristic_wait_probs(engine, q, perspective)
 
 ## 一次算出所有竞品对手：{"tenpai": Array[4] float, "waits": Array[4] (PackedFloat32Array 或 null), "learned": bool, "danger_model": bool}
-##   · waits[q] 在 DANG 在场时 = 对手 q 对每张牌的「真实放铳概率」× 增益前的原始概率（只填 perspective 手牌里的牌型，其余为 0；已报听对手全 0，由精确危险度表接管）
+##   · waits[q] 在 DANG 在场时 = 对手 q 对每张牌的「真实放铳概率」× 增益前的原始概率（只填 perspective 手牌里的牌型，其余为 0）
+##     infer_riichi=true（v6 教师增强）：已报听对手同样填 DANG 概率（不再置 0），由调用方统一用 DANG 接管；
+##     缺省 false = v4/v5 行为（已报听对手走精确手写危险度表）
 ##   · DANG 不在场时 = TENP 的 sigmoid 待牌概率（v4 行为）
-static func danger_table(engine: MatchEngine, perspective: int) -> Dictionary:
+static func danger_table(engine: MatchEngine, perspective: int, infer_riichi: bool = false) -> Dictionary:
 	var tp: Array = [0.0, 0.0, 0.0, 0.0]
 	var wp: Array = [null, null, null, null]
 	var use_dang := is_danger_loaded() and DANG_IN_DEFENSE
@@ -612,7 +612,7 @@ static func danger_table(engine: MatchEngine, perspective: int) -> Dictionary:
 			var arr2 := PackedFloat32Array()
 			arr2.resize(WAIT_DIM)
 			arr2.fill(0.0)
-			if not bool(engine.is_riichi[q]):
+			if not bool(engine.is_riichi[q]) or infer_riichi:
 				var partial := _danger_partial(base) if base.size() == FEAT_DIM else PackedFloat32Array()
 				for t2 in hand_tiles:
 					if partial.size() == _d_h:

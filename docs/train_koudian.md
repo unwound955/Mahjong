@@ -260,3 +260,45 @@ pwsh -NoProfile -File train\logs_v5\run_bench1000_v5sp.ps1
 Copy-Item train\data\v5sp_B.bin assets\ai\mahjong_nn_koudian_v3.bin -Force
 # Copy-Item train\data\v5_bc_init.bin assets\ai\mahjong_nn_koudian_v3.bin -Force
 ```
+
+## 14. v6 阶段一（P0 配对基准 + P1 教师感知 + P1.5 教师增强/学生重训 + P2a 轻量重排）
+
+> 详细报告见 `docs/koudian_v6_report.md`。**部署变更：仅 TENP 换为 `train/data/tenpai_v6_h128.bin`（SHA256 `D439AC15…9961`，h=128，21,082 B；旧快照 `train/data/v6_init/tenpai_v5.bin`）；KDN3 主权重保持 v5sp B（`3188396B…D466`），v6b_B 未过门禁不部署；P2a 负收益不启用。**
+
+- **P0 配对基准**：`tools/bench_ai.gd` 新增 `--paired=1`（同 seed 手牌 A/B 换座各打一遍，按牌对取均值后 bootstrap）与 `--dump`；新增 `train/agg_pair_bench.py`、`train/logs_v6/run_bench_pair.ps1`（12 分片，支持 `-A/-APath/-B/-BPath/-Deals/-Shards/-Seed/-OutDir/-V3B`，`-V3B` 格式 `key=value,key=value`）。600 对 CI 半宽 0.038，1008 对 0.049。
+- **P1 TENP**：`train/eval_tenp.py` 统一留出评估（v6 tenpai 末 10%，n=83,051）。v5(h64) top1/top3 16.0/48.4 → v6_h128 **16.8/49.0** → v6_h192 15.3/47.8；部署 h=128（训练：v4+v5+v6 tenpai，16 ep，batch 1024，lr 0.002，suit-aug）。`train_tenpai.py` 日志新增 top3。
+- **P1 DANG 进教师**：`wait_inference.gd` `DANG_IN_DEFENSE := true`（教师与 master 同口径，`danger_prob_coef()=3.0`）；同口径下 hard_v3 变强（部署 vs hard_v3 由 v5 时期 −0.118 变为 −0.008 CI 跨 0），跨时期数字不可直接比较。
+- **v6 基线采样**（hard_v3 教师，`train/logs_v6/run_sample_v6.ps1`，12×350=4,200 局，种子 14000000+k×1e7）：self 186,902 / claim 18,290 / tenpai 830,513，bad=0。
+- **P1.5a hard_v3b 教师增强**（`ai_player.gd`+`wait_inference.gd`+`collect_training.gd`）：`MAHJONG_V3B=dang_all=1,coef=3.0,rankutil=1,defscale=0,haz=0`；`danger_table(..., infer_riichi)` 让已报听对手也走 DANG；`v3b_self_action_scores`/`v3b_claim_scores` 供采样器同口径记录教师分。消融（600 对/组，vs hard_v3）：默认 avg_rank −0.025 CI[−0.064,+0.013]，放铳 **−2.62pp [−4.08,−1.17]**；coef 2.0/4.5/1.5、defscale 2.4 放铳均显著降 2.2～3.5pp，avg_rank 均跨 0；`dang_all=0,rankutil=0` 与 hard_v3 逐位一致；`rankutil` 无可观测影响。
+- **P1.5b v6b 学生**（`run_sample_v6b.ps1` + `run_train_v6b.ps1`）：四座 hard_v3b 自博弈 4,200 局（种子 24000000+k×1e7，约 1,010 s）→ self 191,798 / claim 19,067 / tenpai 859,362，bad=0。A=纯 v6b 名次加权（δ=−0.7，离线 top1/regret 56.2/7.11，claim 77.1/7.01）；B=A+30% v5sp 混训（δ=−0.7，离线 58.1/5.92，claim 81.8/5.09）。1008 对门禁（seed 90000）：B vs 部署 −0.0179 CI[−0.063,+0.031]；B vs hard_v3 −0.0124 CI[−0.060,+0.038]；B vs hard **+0.0303 CI[−0.020,+0.077]**（点估计变差，仅放铳显著低于部署 −1.69pp）→ **不过门禁，不部署**。原因：v3b 教师轨迹偏防守（低放铳/低胡率），顺位收益不高于 v5sp master 自博弈数据。
+- **P2a 轻量重排**：`master_p2a` 档位（`MAHJONG_P2A`=top-K，默认 3；NN top-K 内按 v3 教师分重排，`P2A_MARGIN=2.0`、`NN_ADOPT_TOL=1.0`）。vs 部署 avg_rank **+0.0437 CI[−0.003,+0.090]**、胜率 −1.86pp → 负收益，不启用；`master` 原路径零改动。
+- **回归**：tests 469/0；smoke `UI SMOKE OK missing=[]`；verify_v3_pipeline 100 局 `RESULT: OK`（master KDN3 steps=5642 illegal=0 tol_bad=0）。
+- **复现**：见 `docs/koudian_v6_report.md` §11。
+
+## 15. v6 阶段二（P2b 价值前瞻搜索 + P3 终局价值头/离线 RL + P4 ExIt 第 1 轮）
+
+> 详细报告见 `docs/koudian_v6_report.md` §12～§19。**部署结论：主权重仍不换（三组候选 avg_rank CI 全跨 0）；新增 `assets/ai/mahjong_value.bin`（VALU 价值头，`train/data/v7_value.bin` 副本，84,766 B），不影响旧路径；`master`、`master_alt`、`hard_v3b` 等旧档位行为不变，新增实验档位 `master_search`（bench 用）。** 不提交 `train/data/*.bin`。
+
+- **P3 价值头**（`train/train_value.py` 新建）：325 维 v3 特征 → 单隐层 MLP h=128 → 4 名次 logits + 1 终分回归（`(pts−10000)/10000`）；VALU 格式 `"VALU" + <4I(325,h,5,0) + f16 W1[h][in], b1[h], W2[5][h], b2[5]`。16 ep 过拟合（ce 1.2646）→ 6 ep：留出 **ce 1.2442 / rank acc 43.2% / pts_mae 0.0068 / E[rank] corr 0.393**。`--predict-out` 可导出逐行预测 npy。
+- **P3 AWAC 权重**（`train/rl_weights.py` 新建）：`A=u(rank)−E_V[u|s]`，`w=exp(clamp(A/τ,−clip,clip))`，τ=0.5、clip=1.2、均值归一 1 → `train/data/v7_rlw_0..11.npy`（mean 1.000，0.211～2.391，adv_std 0.657，corr(EV,u)=0.414）。**注意输出编号按文件名 shard 编号**（`_10` 与 `_2` 的字典序坑）。
+- **P3 训练接入**（`train/train_v3.py`）：新增 `--rl-weights-files`（逗号分隔 npy 列表，数量同 `--data`；按行乘到新数据样本权重，在 outcome-mode 之前；`split_holdout` 后按训练行数切片对齐，兼容全 shard 权重）。
+- **P3 v7_rl**（`train/logs_v6/run_train_v7rl.ps1`）：v5sp 12 片 + rl 权重 + 30% v4 旧数据，`--outcome-mode none --mix-old-ratio 0.3`，其余超参同 v5sp_B；608 s；δ=−0.7（equal，67.0/67.0，agree 67.0）；离线 discard **59.7 / top3 85.3 / regret 4.86**，claim **84.5 / 4.04**（skip/pon/daiminkan 59.0/91.6/76.9）；门禁 vs 部署 **−0.0015 CI[−0.0442,+0.0397]**、胜率 −0.57pp、放铳 −0.12pp → 中性，不部署。
+- **P2b 引擎快照**（`src/core/match_engine.gd`）：`snapshot()` / `restore(snap)` 深拷贝 39 项局内可变状态（含 `rng.state`、`replay_log`）。`train/logs_v6/test_snapshot.gd` twin 对照：**games_equal=5/5, lookahead_calls=22, mismatches=0**。
+- **P2b 搜索档位**（`src/core/ai_player.gd` + `src/core/nn_value.gd`）：`master_search` = NN top-K（`MAHJONG_SEARCH_K` 默认 3，`P2A_MARGIN=2.0`，`NN_ADOPT_TOL=1.0`）→ 快照执行 → 对手策略（`MAHJONG_SEARCH_POL` 默认 hard_v3）推进到己方下一次自回合/本局结束 → `NnValue.expected_utility`（终局用名次效用）→ 排序 `价值 + MAHJONG_SEARCH_BETA(0.12)×(logit−max)`；未加载价值头退化 `master`。1008 对 640 s（约 2× 耗时）：vs 部署 **−0.0020 CI[−0.0461,+0.0412]**、放铳 −0.94pp [−2.46,+0.47] → 中性，不默认启用。
+- **P4 ExIt 第 1 轮**：`tools/collect_training.gd` 新增 `--teacher=v3b`（行动者/标签教师解耦）；`train/logs_v6/run_sample_v7e.ps1`（四座 master 自博弈 4,200 局，种子 34000000+k×1e7，约 1,105 s，标签 hard_v3b）→ self 182,702 / claim 18,445（bad=0）；`run_train_v7e.ps1`（v7e + 30% v5sp 混训，552 s）→ δ=−0.6（equal 70.6/71.5）；离线 discard top1 60.1 / top3 85.3 / regret 6.19（v3b 标签口径）；门禁 vs 部署 **−0.0114 CI[−0.0566,+0.0313]**、胜率 −0.50pp [−2.26,+1.22]、**放铳 −2.41pp [−3.97,−0.92] 显著低** → 顺位不显著，不替换主权重。
+- **回归**：tests 469/0；smoke `UI SMOKE OK missing=[]`；verify_v3_pipeline 100 局 `RESULT: OK`（`train/logs_v6/verify_v6_stage2.log`）；test_snapshot 5/5 一致。
+- **复现**：见 `docs/koudian_v6_report.md` §19。
+
+## 16. v6 阶段三（P5 动作级：Q/A 动作级优势头 + 动作级 AWAC + `master_q` 重排档位）
+
+> 详细报告见 `docs/koudian_v6_report.md` §20。**部署结论：三组门禁全未过，主权重仍为 v5sp B（δ=−0.6）；新增 `assets/ai/mahjong_qadv.bin`（QADV 动作级优势头，118,564 B，SHA256 `2D1CB4CA…6B1C27`）与实验档位 `master_q`；`master` 原路径不变。** 不提交 `train/data/*.bin`。
+
+- **Q 标签生成**（`tools/gen_q_labels.gd` 新建 + `train/logs_v6/run_gen_qadv.ps1`）：四座 master 自博弈，按 p=0.12 抽样自回合决策，NN top-K（K=3，间隔 2.0，容差 1.0）≥2 时对每个候选调 `_lookahead_value`（hard_v3 rollout 前瞻价值）；二进制 `feat 325×f4 + n u8 + n×{slot u16, q f32}`（组 1301+6n 字节）。12 路 `--hands=200 --cap=600 --seed=71000+k×137` 约 8–9 分钟，每路 ~420 组；合计 **5,059 组 / 11,928 候选**（组内 gap 中位 0.020，p90 0.083）。
+- **QADV 头**（`train/train_qadv.py` 新建）：`Linear(325,128)→ReLU→Linear(128,136)`；目标 `t=q−V_VALU(s)`（std 0.122）；loss = 候选 MSE + 0.5×候选间 softmax CE（σ=0.10）；40 ep lr 1e-3；留出 **候选内 top1 一致率 58.0%（峰值 61.6%），corr 0.396**；导出 `train/data/v8_qadv.bin`→`assets/ai/mahjong_qadv.bin`。
+- **动作级 AWAC 权重**（`train/adv_weights.py` 新建）：读 QADV 对 v5sp 12 片逐行取 `A(s)[:, chosen_slot]`，`w=exp(clamp(A/0.08,−1.2,1.2))` 均值归一 1 → `data/v8_advw_0..11.npy`（0.233～2.623，adv_std 0.085，adv_mean +0.021）。
+- **v8_q**（`train/logs_v6/run_train_v8q.ps1`）：v5sp 12 片 + 动作级权重 + 30% v4 混训（`--outcome-mode none --mix-old-ratio 0.3`），612 s；δ=−0.9（equal 67.3/67.3）；离线 discard **60.5 / 85.8 / 4.71**、claim **84.5 / 4.04**（skip/pon/daiminkan 59.0/91.6/76.9）；门禁 vs 部署 **−0.0045 CI[−0.0456,+0.0367]** → 中性，不部署。
+- **`master_q` 档位**（`src/core/nn_q.gd` 新建 + `ai_player.gd`）：`MAHJONG_Q_ETA` 默认 2.0、`MAHJONG_Q_K` 默认 3；候选池按 `logit + ETA×A(s,slot)` 重排，QADV 未加载退化 master。1008 对 vs 部署：η=2.0 **+0.0198 CI[−0.0144,+0.0546]**；η=0.5 **+0.0109 CI[−0.0218,+0.0432]** → 均跨 0 且点估计偏负，不启用。
+- **未做**：C 软标签蒸馏、D 的 PUCT/根节点 Q 搜索与 GDExtension 提速、E ExIt 迭代。
+- **原因**：标签量小（5,059 组）+ 单次 hard_v3 rollout 前瞻噪声大，A 头仅学到 ~58% 候选内信号；其教师（hard_v3 rollout+VALU）本身不强于 master，重排/加权改变不了策略上限；A 行内方差小（0.085），对梯度调制弱。
+- **回归**：tests 469/0；smoke `UI SMOKE OK missing=[]`；verify_v3_pipeline 100 局 `RESULT: OK`（master steps=5643 illegal=0 tol_bad=0，`train/logs_v6/verify_v6_stage3.log`）。
+- **复现**：见 `docs/koudian_v6_report.md` §20.7。
